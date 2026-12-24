@@ -1137,14 +1137,13 @@ impl Out {
             }
             let dir = builder.tempdir_in(parent)?;
             // Staging remains private because the containing directory is private.
-            // Preserve the normal creation mode (filtered by umask) at publication.
-            let file_builder = &mut tempfile::Builder::new();
+            // Preserve the normal creation mode (filtered by umask) at publication;
+            // tempfile_in forces 0o600 on Unix whereas OpenOptions uses the default mode.
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file_builder.permissions(std::fs::Permissions::from_mode(0o666));
-            }
-            let file = file_builder.tempfile_in(dir.path())?;
+            let file =
+                tempfile::Builder::new().make_in(dir.path(), |p| std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(p))?;
+            #[cfg(windows)]
+            let file = tempfile::Builder::new().tempfile_in(dir.path())?;
             crate::file_access::check_write(file.path()).map_err(std::io::Error::other)?;
             Ok(Out::File(std::io::BufWriter::with_capacity(1 << 20, file), dir))
         }
