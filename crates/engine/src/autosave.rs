@@ -71,16 +71,30 @@ impl Autosaver {
     /// Wait until everything handed over so far is done. A failure returned here isn't reported
     /// again by `failure`.
     pub fn flush(&self) -> Result<()> {
+        self.wait_for_flush(None)
+    }
+
+    /// Like [`Self::flush`], but gives up after `limit` when the writer hasn't answered, a disk
+    /// that stalls instead of failing: the write goes on in the background, and its failure, if
+    /// any, is reported by `failure` as for any write nobody waited for.
+    pub fn flush_within(&self, limit: Duration) -> Result<()> {
+        self.wait_for_flush(Some(limit))
+    }
+
+    fn wait_for_flush(&self, limit: Option<Duration>) -> Result<()> {
         let (tx, rx) = channel();
         self.send(Job::Flush(tx));
-        let done = rx.recv().unwrap_or_else(|_| Err(STOPPED.into()));
+        let done = match answer_within(&rx, limit) {
+            Ok(done) => done,
+            Err(timed_out) => return Err(EngineError::Io(timed_out)),
+        };
         if done.is_err() {
             self.failure();
         }
         done.map_err(EngineError::Io)
     }
 
-    /// The newest failure since the last call.
+    /// The newest failure since the last call, unless a later write made it good.
     pub fn failure(&self) -> Option<String> {
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
@@ -89,6 +103,21 @@ impl Autosaver {
         if self.jobs.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
             report(&self.failure, STOPPED.into());
         }
+    }
+}
+
+/// The writer's answer to a flush, waiting at most `limit` for it (for ever without one). A
+/// writer that is gone answers with a failure; one that is too slow gives the text for the status
+/// as the `Err`.
+fn answer_within(
+    rx: &Receiver<std::result::Result<(), String>>,
+    limit: Option<Duration>,
+) -> std::result::Result<std::result::Result<(), String>, String> {
+    let Some(limit) = limit else { return Ok(rx.recv().unwrap_or_else(|_| Err(STOPPED.into()))) };
+    match rx.recv_timeout(limit) {
+        Ok(done) => Ok(done),
+        Err(RecvTimeoutError::Timeout) => Err(format!("the autosave didn't finish within {} s", limit.as_secs().max(1))),
+        Err(RecvTimeoutError::Disconnected) => Ok(Err(STOPPED.into())),
     }
 }
 
@@ -164,6 +193,8 @@ impl Writer {
     fn write_pending(&mut self) {
         let Some((session, origin, recording)) = self.pending.take() else { return };
         self.last = Some(Instant::now());
+        // This write goes over the last one: how that went no longer matters.
+        self.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             if self.folder.is_none() {
                 self.folder = Some(Autosave::create(&self.root, &session.name)?);
@@ -1467,6 +1498,56 @@ mod tests {
         recover(&mut r, &leftovers(&root)[0]).unwrap();
         assert_eq!(r.session().sources.len(), 6);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_flush_gives_up_on_a_writer_that_never_answers() {
+        let (tx, rx) = channel();
+        let started = Instant::now();
+        let gave_up = answer_within(&rx, Some(Duration::from_millis(50))).unwrap_err();
+        assert!(gave_up.contains("didn't finish"), "{gave_up}");
+        assert!(started.elapsed() < Duration::from_secs(30), "it did not wait for ever");
+        tx.send(Ok(())).unwrap();
+        assert_eq!(answer_within(&rx, Some(Duration::from_secs(30))), Ok(Ok(())), "an answer in time is the answer");
+        drop(tx);
+        assert_eq!(answer_within(&rx, Some(Duration::from_secs(30))), Ok(Err(STOPPED.into())), "a writer that is gone is a failure");
+    }
+
+    #[test]
+    fn a_flush_within_a_limit_returns_the_write_that_finished() {
+        let root = folder("autosave-flush-within");
+        let w = Autosaver::new(root.clone());
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        w.write(e.session_arc(), None, None);
+        w.flush_within(Duration::from_secs(60)).unwrap();
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_flush_that_succeeds_drops_the_failure_of_an_older_write() {
+        let dir = folder("autosave-superseded");
+        let root = dir.join("Autosave");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        // A file where the folder goes: the first write fails.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&root, b"a file where the folder goes").unwrap();
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, None);
+        assert!(w.flush().is_err(), "the write fails");
+        assert_eq!(w.failure(), None, "a failure flush returned isn't reported again");
+        // The older write fails in the background; the next one, flushed, succeeds.
+        w.write(e.session_arc(), None, None);
+        let (tx, rx) = channel();
+        w.send(Job::Flush(tx));
+        assert!(rx.recv().unwrap().is_err());
+        std::fs::remove_file(&root).unwrap();
+        w.write(e.session_arc(), None, None);
+        w.flush().unwrap();
+        assert_eq!(w.failure(), None, "the write that succeeded made the older failure good");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Autosaves are unsaved work: on Unix the folders the autosaver makes are owner-only, and an
