@@ -610,6 +610,17 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The last Stop couldn't read a take back, and its status says what becomes of it.
+    take_unread: bool,
+    /// The status Stop (or the failure that ended the recording) left about that take: a later fault
+    /// is said after it, replacing what an earlier one said there. Cleared with `take_unread`.
+    take_notice: Option<String>,
+    /// The recording that ended with `take_unread` ended since the input was last checked: a fault of
+    /// its disk that the recorder reports now is that recording's, and its status already says what
+    /// becomes of the take. Cleared by the first check of the input after that.
+    take_just_ended: bool,
+    /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
+    take_unsaved: bool,
     pub ui: UiState,
     /// The status text of the last invalid-parameter error from a document edit command, which
     /// a session replacement should clear. A later command error, an explicit status or a
@@ -795,8 +806,13 @@ pub struct SoundApp {
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
     pub quit_requested: bool,
+    pub(crate) bounce_close_pending: bool,
+    /// The held close was answered in Save Changes (Don't Save): it quits without asking again.
+    pub(crate) bounce_close_decided: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,
+    /// Where playback started, was moved to or came round to: an automation pass writes nothing before it.
+    write_start: Samples,
     /// Tracks whose automation was touched during this pass (Touch/Latch writing).
     touched: std::collections::HashSet<TrackId>,
     /// Set by a panel for each frame a gesture with no button held (a run of wheel turns) is

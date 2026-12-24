@@ -2,6 +2,13 @@ use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
 use soundcraft_engine::cmd::{groups_suspended, send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
+/// Whether command `id` saves or renders what the plugins are set to.
+fn stores_plugin_settings(id: &str) -> bool {
+    id.starts_with("session.save")
+        || id.starts_with("file.bounce")
+        || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit" | "track.bounce")
+}
+
 impl SoundApp {
     /// Say on the status line, and through its live region, how many clips a move or copy
     /// placed, so a drop away from focus is heard, and how much automation didn't come along.
@@ -211,6 +218,14 @@ impl SoundApp {
 
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
+        // Every direct control command takes this path. Do not let one adopt media or open
+        // another writer onto the reserved destination while the modal's worker is publishing.
+        // Releasing a sounding MIDI note is not a document edit or a file write. A timed
+        // audition can expire while publication is holding the rest of the commands.
+        let releasing_audition = id == "midi.audition" && params.get("on").and_then(Value::as_bool) == Some(false);
+        if !releasing_audition && let Some(result) = bounce::publication_command(self, id) {
+            return result;
+        }
         self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
@@ -227,14 +242,11 @@ impl SoundApp {
             self.drag_origin = None;
         }
         let stored = self.store_moved_plugin_states(id, &params)?;
-        if !stored
-            && (id.starts_with("session.save")
-                || id.starts_with("file.bounce")
-                || ["file.export_selected_tracks_as_session", "track.save_preset"].contains(&id))
-        {
+        if !stored && stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is
-            // saved however the command was reached. An edit made in a plugin's editor since the last
-            // poll is taken first, or a queued older value would be stored beside the newer state.
+            // saved and heard however the command was reached. An edit made in a plugin's editor
+            // since the last poll is taken first, or a queued older value would be stored beside
+            // the newer state.
             self.editor_poll_due = true;
             self.apply_editor_edits();
             self.capture_plugin_states();
