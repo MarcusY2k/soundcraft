@@ -328,6 +328,18 @@ impl Shared {
         self.taken.fetch_add((data.len() / frame.max(1)) as u64, Ordering::Release);
     }
 
+    /// The input callback for one interleaved `block` of a recorder with no device (see [`Recorder::feed`]).
+    fn deliver(&self, block: &[f32], channels: usize) {
+        let frame = channels.max(1);
+        self.period.store((block.len() / frame) as u64, Ordering::Relaxed);
+        self.guarded(|| {
+            self.listen(block, frame);
+            if self.armed.load(Ordering::Acquire) {
+                self.take_in(block, frame, &mut 0);
+            }
+        });
+    }
+
     /// The input callback's work while armed. Samples that don't fit are owed (`owed`) and queued
     /// as silence before the next block, so the take keeps its timing.
     fn capture(&self, data: &[f32], owed: &mut usize) {
@@ -468,6 +480,20 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
         })
         .min_by_key(|(rank, channels, _)| (*rank, *channels))
         .map(|(_, _, config)| config)
+}
+
+/// Feeds a [`Recorder::without_device`] while something else holds it, as an input device would.
+#[doc(hidden)]
+pub struct TestInput {
+    shared: Arc<Shared>,
+    channels: usize,
+}
+
+impl TestInput {
+    /// One input callback with this interleaved block, as [`Recorder::feed`].
+    pub fn send(&self, block: &[f32]) {
+        self.shared.deliver(block, self.channels);
+    }
 }
 
 /// The input configuration the recorder opens, which the routing menu also uses for its width:
@@ -814,14 +840,13 @@ impl Recorder {
     /// [`Recorder::without_device`]). Not for a recorder with a device.
     #[doc(hidden)]
     pub fn feed(&self, block: &[f32]) {
-        let frame = self.channels.max(1);
-        self.shared.period.store((block.len() / frame) as u64, Ordering::Relaxed);
-        self.shared.guarded(|| {
-            self.shared.listen(block, frame);
-            if self.shared.armed.load(Ordering::Acquire) {
-                self.shared.take_in(block, frame, &mut 0);
-            }
-        });
+        self.shared.deliver(block, self.channels);
+    }
+
+    /// [`Recorder::feed`] for another thread, or a closure, while this recorder is held elsewhere.
+    #[doc(hidden)]
+    pub fn test_input(&self) -> TestInput {
+        TestInput { shared: Arc::clone(&self.shared), channels: self.channels }
     }
 
     /// Input the current take has lost to a slow disk so far, in milliseconds.
@@ -904,7 +929,11 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         }
         done.extend(t.full.drain(..).map(|path| (t.id, path)));
         if t.frames == 0 {
-            let _ = std::fs::remove_file(&t.path);
+            // Only remove the file this take created: if the pathname now names something else
+            // (a folder above it was swapped for a link, the file was replaced), leave it alone.
+            if still_the_created_file(&t.file, &t.path) {
+                let _ = std::fs::remove_file(&t.path);
+            }
         } else {
             done.push((t.id, t.path));
         }
@@ -915,6 +944,31 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
     silent.sort_unstable();
     silent.dedup();
     ((done, problem), silent)
+}
+
+/// Whether `path` still names the regular file `file` is open on. On Unix that compares device
+/// and inode, which also catches a folder above `path` replaced by a link; elsewhere it checks
+/// that the pathname is a regular file that is not a link and that its length and creation time
+/// equal those of the open file. That is a best effort, not a file identity. It catches a link, a
+/// file of another length and a replacement in another folder (a swapped parent folder), but not
+/// a header-sized file put at the same path in the same folder shortly after the take's file was
+/// moved or deleted: Windows can give it the old creation time (file-system tunneling).
+fn still_the_created_file(file: &File, path: &Path) -> bool {
+    let Ok(opened) = file.metadata() else { return false };
+    let Ok(named) = std::fs::symlink_metadata(path) else { return false };
+    if !named.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        opened.dev() == named.dev() && opened.ino() == named.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        // Best effort, not a file identity: an unreadable creation time keeps the file.
+        opened.len() == named.len() && matches!((opened.created(), named.created()), (Ok(a), Ok(b)) if a == b)
+    }
 }
 
 /// The files a take writer made for a take, in order, for [`Recorder::finish`] should the writer be gone.
@@ -1105,6 +1159,36 @@ mod tests {
 
     /// Files no take in these tests fills.
     const ONE_FILE: TakeFiles = TakeFiles { create_parent: true, samples: u64::MAX, part, header };
+
+    #[test]
+    fn empty_take_cleanup_only_removes_the_file_the_take_created() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-empty-take-{}", std::process::id()));
+        let path = dir.join("take.wav");
+        let take = TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
+        assert!(still_the_created_file(&take.file, &path));
+        // The pathname is now a different file with the same name: it is not ours to remove.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"someone else's").unwrap();
+        assert!(!still_the_created_file(&take.file, &path));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(dir.join("elsewhere"), &path).unwrap();
+            assert!(!still_the_created_file(&take.file, &path));
+            // A take's file moved away and a file of the same length put at its path: only the
+            // identity tells them apart. Not armed, the writer stops at once with an empty take.
+            let path = dir.join("moved-take.wav");
+            let moved = TakeWriter::create(TrackId(2), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
+            let replacement = vec![0x55; std::fs::read(&path).unwrap().len()];
+            std::fs::rename(&path, dir.join("aside.wav")).unwrap();
+            std::fs::write(&path, &replacement).unwrap();
+            let ((done, problem), _) = write_takes(&Shared::new(CaptureRing::new(64), 1), vec![moved], 1);
+            assert_eq!((done, problem), (Vec::new(), None));
+            assert_eq!(std::fs::read(&path).unwrap(), replacement);
+        }
+        drop(take);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_managed_take_cannot_recreate_a_disconnected_folder() {

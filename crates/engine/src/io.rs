@@ -14,6 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod bundle;
 mod import;
 #[cfg(any(unix, windows))]
+pub(crate) fn relink_path(path: &Path) -> Result<&str> {
+    import::Link::storable(path)
+}
+#[cfg(any(unix, windows))]
 pub mod managed;
 mod midi;
 mod midi_take;
@@ -46,8 +50,8 @@ pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, p
 pub use import::{decode_into, decode_link};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
-    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeEvent, add_midi_recording, add_midi_recording_from,
-    midi_record_inputs, records_midi,
+    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeData, MidiTakeEvent, add_midi_recording,
+    add_midi_recording_from, add_midi_take, midi_record_inputs, records_midi,
 };
 pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
@@ -2523,6 +2527,12 @@ fn write_session_at(
                 && let Some(original) = path_from(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?
             {
                 src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
+            }
+            // A live external link with no catalog identity has no fallback
+            // when the new session cannot refer to its share. Keep offline
+            // references and background backups on the existing path.
+            if !overwrite && !same_dir && src.media_identity.is_none() && src.reference.digest.is_some() && s.pool.contains(src.id) {
+                stored_path(&src.path, &p).map_err(|err| EngineError::Io(format!("{}: the new session cannot reopen this link: {err}", src.name)))?;
             }
             continue;
         }
