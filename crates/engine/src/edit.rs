@@ -964,9 +964,9 @@ fn take_out_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
 ///
 /// A [`Fade`] always runs from silence to full level over its own length, so it can't say "the rest of a longer
 /// fade": trimmed, one side of the crossfade would start or stop at full level on top of the other. A fade no
-/// other clip overlaps is left as it is.
-pub(crate) fn keep_cut_crossfades(c: &Clip, clips: &[Clip], range: Range) -> Option<Clip> {
-    if !c.is_audio() {
+/// other clip overlaps is left as it is, and so is one of a clip whose gain is bypassed: its line would not be heard.
+pub(crate) fn keep_cut_crossfades(s: &Session, c: &Clip, clips: &[Clip], range: Range) -> Option<Clip> {
+    if !c.is_audio() || soundcraft_mix::clip_gain_bypassed(s, c.id) {
         return None;
     }
     let cut = |span: Range| {
@@ -1060,7 +1060,7 @@ pub fn copy_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
     let mut out = Vec::new();
     for c in tr.clips() {
         let Some(isect) = c.range().intersect(&range) else { continue };
-        let mut part = keep_cut_crossfades(c, tr.clips(), range).unwrap_or_else(|| c.clone());
+        let mut part = keep_cut_crossfades(s, c, tr.clips(), range).unwrap_or_else(|| c.clone());
         if isect.start > part.start {
             let old = part.start;
             trim_start(&mut part, isect.start);
@@ -1908,17 +1908,26 @@ pub fn delta_to_end_at(s: &Session, track: TrackId, c: &Clip, end: Samples) -> S
         return delta;
     }
     let (t, place) = (TimeCtx::of(s), TickSpan::of(s, c.range(), c.start));
-    delta = t.sample_at(t.tempo.samples_to_ticks_f(end, t.sr) - place.length).saturating_sub(c.start);
-    // Rounding may leave it a sample past `end`.
-    for _ in 0..4 {
+    let lands_at = |delta: Samples| {
         let mut there = c.clone();
         there.start = c.start.saturating_add(delta);
         place.fit(s, track, &mut there, c.start.saturating_add(delta));
-        let past = there.end().saturating_sub(end);
+        there.end()
+    };
+    delta = t.sample_at(t.tempo.samples_to_ticks_f(end, t.sr) - place.length).saturating_sub(c.start);
+    // Rounding may leave it a sample past `end`, or short of it.
+    for _ in 0..4 {
+        let past = lands_at(delta).saturating_sub(end);
         if past <= 0 {
             break;
         }
         delta = delta.saturating_sub(past);
+    }
+    for _ in 0..4 {
+        if lands_at(delta) >= end || lands_at(delta.saturating_add(1)) > end {
+            break;
+        }
+        delta = delta.saturating_add(1);
     }
     delta
 }
@@ -1964,13 +1973,19 @@ fn delta_to_end(t: TimeCtx<'_>, c: Moving, origin: Samples, end: Samples) -> Sam
     } else {
         t.sample_at(ticks(end) - place.length).saturating_sub(c.range.start)
     };
-    // Rounding may leave it a sample past `end`.
+    // Rounding may leave it a sample past `end`, or short of it.
     for _ in 0..4 {
         let past = landing(t, c, origin, delta).end.saturating_sub(end);
         if past <= 0 {
             break;
         }
         delta = delta.saturating_sub(past);
+    }
+    for _ in 0..4 {
+        if landing(t, c, origin, delta).end >= end || landing(t, c, origin, delta.saturating_add(1)).end > end {
+            break;
+        }
+        delta = delta.saturating_add(1);
     }
     delta
 }
@@ -2645,6 +2660,15 @@ pub fn grid_delta(s: &Session, clip: &Clip, raw: Samples, relative: bool, moving
     s.snap_to_grid_excluding(from.saturating_add(raw), moving).saturating_sub(from)
 }
 
+/// Timeline bounds used by the Trim tool for the clip's source, including the current clip extent.
+pub fn trim_source_bounds(s: &Session, clip: &Clip) -> Option<(Samples, Samples)> {
+    // The mixer reads from offset + rel / stretch, so the source spans stretch times as many timeline samples.
+    let stretch = if clip.stretch.is_finite() && clip.stretch > 0.0 { clip.stretch } else { 1.0 };
+    let scale = |n: Samples| if (stretch - 1.0).abs() >= 1e-9 { (n as f64 * stretch).round() as Samples } else { n };
+    let start = clip.start.saturating_sub(scale(clip.source_offset()));
+    material_len(s, clip).map(|n| (start.min(clip.start), start.saturating_add(scale(n)).max(clip.end())))
+}
+
 /// Trim a clip's edges to `start` and/or `end` like the Trim tool, never past its file. In
 /// Shuffle mode the start stays put (the material slides under it) and later clips follow the
 /// change, up to a locked clip; otherwise a trim stops at the neighbouring clips.
@@ -2660,6 +2684,32 @@ pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Optio
         follow_automation(s, track, old_end, moved);
     }
     Some(c)
+}
+
+fn trim_timeline_bounds(s: &Session, track: TrackId, old: &Clip, shuffle: bool, together: &[ClipId]) -> (Samples, Samples) {
+    let (mut lo, mut hi) = (Samples::MIN, Samples::MAX);
+    if shuffle {
+        let room = shuffle_room(s, track, old.end()).max(0);
+        lo = old.start.saturating_sub(room);
+        hi = old.end().saturating_add(room);
+    } else {
+        let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != old.id && !together.contains(&c.id));
+        if let Some(prev) = others.clone().filter(|c| c.start < old.start).map(Clip::end).max() {
+            lo = lo.max(prev.min(old.start));
+        }
+        if let Some(next) = others.filter(|c| c.start > old.start).map(|c| c.start).min() {
+            hi = hi.min(next.max(old.end()));
+        }
+        lo = lo.max(0);
+    }
+    (lo, hi)
+}
+
+/// How far the Trim tool can extend either edge of an unlocked clip.
+pub fn trim_extension_bounds(s: &Session, id: ClipId, shuffle: bool) -> Option<(Samples, Samples)> {
+    let (track, clip) = s.find_clip(id).filter(|(_, c)| !c.edit_locked)?;
+    let (lo, hi) = trim_timeline_bounds(s, track, clip, shuffle, &[]);
+    Some(trim_source_bounds(s, clip).map_or((lo, hi), |(start, end)| (lo.max(start), hi.min(end))))
 }
 
 /// The clip [`trim_clip`] would leave, without changing the session, so a trim drag can draw it
@@ -2679,33 +2729,12 @@ pub(crate) fn trimmed_with(
     together: &[ClipId],
 ) -> Option<(Clip, Samples)> {
     let (track, old) = s.find_clip(id).filter(|(_, c)| !c.edit_locked)?;
-    let (mut lo, mut hi) = (Samples::MIN, Samples::MAX);
-    if shuffle {
-        let room = shuffle_room(s, track, old.end()).max(0);
-        lo = old.start.saturating_sub(room);
-        hi = old.end().saturating_add(room);
-    } else {
-        let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != id && !together.contains(&c.id));
-        if let Some(prev) = others.clone().filter(|c| c.start < old.start).map(Clip::end).max() {
-            lo = lo.max(prev.min(old.start));
-        }
-        if let Some(next) = others.filter(|c| c.start > old.start).map(|c| c.start).min() {
-            hi = hi.min(next.max(old.end()));
-        }
-        lo = lo.max(0);
-    }
-    let file = |c: &Clip| {
-        // The mixer plays from `offset + rel / stretch`, so file samples span `stretch` times as many timeline samples.
-        let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
-        let scale = |n: Samples| if (stretch - 1.0).abs() >= 1e-9 { (n as f64 * stretch).round() as Samples } else { n };
-        let start = c.start.saturating_sub(scale(c.source_offset()));
-        material_len(s, c).map(|n| (start.min(c.start), start.saturating_add(scale(n)).max(c.end())))
-    };
+    let (lo, hi) = trim_timeline_bounds(s, track, old, shuffle, together);
     let t = TimeCtx::of(s);
     let mut c = old.clone();
     let mut cut = old.start;
     if let Some(at) = start {
-        let at = at.max(file(&c).map_or(lo, |(f, _)| lo.max(f)));
+        let at = at.max(trim_source_bounds(s, &c).map_or(lo, |(f, _)| lo.max(f)));
         trim_start(&mut c, at);
         rebase_midi_start(&mut c, old.start, t);
         cut = c.start;
@@ -2714,7 +2743,7 @@ pub(crate) fn trimmed_with(
         }
     }
     if let Some(at) = end {
-        c.trim_end_to(at.min(file(&c).map_or(hi, |(_, f)| hi.min(f))));
+        c.trim_end_to(at.min(trim_source_bounds(s, &c).map_or(hi, |(_, f)| hi.min(f))));
     }
     Some((c, cut))
 }
