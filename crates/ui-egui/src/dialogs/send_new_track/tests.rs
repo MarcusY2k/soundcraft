@@ -14,7 +14,7 @@ fn harness(existing_send: bool) -> (Harness<'static, SoundApp>, TrackId) {
         app.run("mix.send", json!({"track": kick.0, "slot": 0, "bus": "Old", "level_db": -9.0})).unwrap();
     }
     app.dialogs.set(Dialog::SendToNewTrack(SendToNewTrack::new(kick, 0, !existing_send)));
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(ui.ctx());
             app.ui(ui);

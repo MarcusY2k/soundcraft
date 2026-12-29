@@ -66,7 +66,10 @@ fn send_new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let sends = &e.session().track(source).ok_or_else(|| bad(CMD, "no track"))?.mixer.sends;
     let slot = explicit.or_else(|| sends.iter().position(Option::is_none)).ok_or_else(|| bad(CMD, "all send slots are in use"))?;
 
-    let track = super::track::new_track_row(e, &row)?.first().copied().ok_or_else(|| bad(CMD, "the track was not created"))?;
+    let track = super::track::new_track_row(e, &row, &mut crate::no_input::NewTrackInputs::default())?
+        .first()
+        .copied()
+        .ok_or_else(|| bad(CMD, "the track was not created"))?;
     let s = e.session_mut();
     let (track_name, format) = s.track(track).map(|t| (t.name.clone(), t.format)).ok_or_else(|| bad(CMD, "the track was not created"))?;
     let name = shared_name(s, track, &track_name);

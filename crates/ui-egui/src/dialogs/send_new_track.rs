@@ -56,7 +56,7 @@ impl SendToNewTrack {
     pub(crate) fn show(&mut self, ui: &mut Ui, enter: bool) -> Option<Value> {
         ui.horizontal(|ui| {
             ui.label(crate::localization::text("Create 1 new"));
-            craft_ui::ComboBox::from_id_salt("snt_fmt")
+            egui::ComboBox::from_id_salt("snt_fmt")
                 .selected_text(crate::localization::text(&self.format))
                 .show_ui(ui, |ui| {
                     for f in ChannelFormat::ALL {
@@ -65,7 +65,7 @@ impl SendToNewTrack {
                 })
                 .response
                 .accessible_name(crate::localization::text("Channel format"));
-            craft_ui::ComboBox::from_id_salt("snt_kind")
+            egui::ComboBox::from_id_salt("snt_kind")
                 .selected_text(crate::localization::text(TrackKind::from_id(&self.kind).map_or("Aux Input", |k| k.label())))
                 .show_ui(ui, |ui| {
                     for k in KINDS {
@@ -77,7 +77,7 @@ impl SendToNewTrack {
                 .response
                 .accessible_name(crate::localization::text("Track kind"));
             ui.label(crate::localization::text("in"));
-            craft_ui::ComboBox::from_id_salt("snt_tb")
+            egui::ComboBox::from_id_salt("snt_tb")
                 .selected_text(crate::localization::text(if self.timebase == "ticks" { "Ticks" } else { "Samples" }))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.timebase, "samples".to_string(), crate::localization::text("Samples"));
