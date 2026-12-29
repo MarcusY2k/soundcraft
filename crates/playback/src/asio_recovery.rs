@@ -97,7 +97,10 @@ impl SlowReopens {
 #[cfg(all(windows, feature = "asio"))]
 pub(crate) mod native {
     use super::{Cadence, Duration, Instant, SlowReopens, SlowStream, buffer_attempts, recovery_due};
-    use crate::{Arc, AudioState, Fault, IdleRecovery, Mutex, Ordering, Player, Shared, stream};
+    use crate::extra::Feed;
+    use crate::load::LoadMeter;
+    use crate::stream::{Output, ReturnedOnDrop, Source};
+    use crate::{Arc, Fault, IdleRecovery, Mutex, Ordering, Player, Shared, stream};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use std::sync::atomic::AtomicBool;
 
@@ -105,67 +108,74 @@ pub(crate) mod native {
         device_id: cpal::DeviceId,
         config: cpal::StreamConfig,
         format: cpal::SampleFormat,
-        graph: Arc<Mutex<AudioState>>,
+        /// The audio state every stream of this output renders, whichever is live.
+        graph: Arc<Mutex<ReturnedOnDrop>>,
+        /// The mix's hardware outputs, and the further devices' feeds (see [`Output`]).
+        width: usize,
+        feeds: Vec<Arc<Feed>>,
         slow: Arc<AtomicBool>,
         retry_at: Option<Instant>,
         reopens: SlowReopens,
     }
 
     impl Recovery {
-        pub(crate) fn new(device_id: cpal::DeviceId, config: cpal::StreamConfig, format: cpal::SampleFormat, state: AudioState) -> Self {
+        pub(crate) fn new(
+            device_id: cpal::DeviceId,
+            config: cpal::StreamConfig,
+            format: cpal::SampleFormat,
+            state: ReturnedOnDrop,
+            out: &Output,
+        ) -> Self {
             Self {
                 device_id,
                 config,
                 format,
                 graph: Arc::new(Mutex::new(state)),
+                width: out.width,
+                feeds: out.feeds.clone(),
                 slow: Arc::default(),
                 retry_at: None,
                 reopens: SlowReopens::default(),
             }
         }
 
-        pub(crate) fn build(&self, device: &cpal::Device, fault: &Arc<Fault>, shared: &Arc<Shared>) -> Result<cpal::Stream, cpal::Error> {
-            self.build_with(device, self.config, fault, shared)
+        pub(crate) fn build(&self, device: &cpal::Device, out: &Output) -> Result<cpal::Stream, cpal::Error> {
+            self.build_with(device, self.config, out)
         }
 
-        fn build_with(
-            &self,
-            device: &cpal::Device,
-            config: cpal::StreamConfig,
-            fault: &Arc<Fault>,
-            shared: &Arc<Shared>,
-        ) -> Result<cpal::Stream, cpal::Error> {
-            let graph = Arc::clone(&self.graph);
+        fn build_with(&self, device: &cpal::Device, config: cpal::StreamConfig, out: &Output) -> Result<cpal::Stream, cpal::Error> {
             let slow = Arc::clone(&self.slow);
             let rate = config.sample_rate;
             let mut cadence = Cadence::default();
-            stream::build_format(
-                device,
-                config,
-                self.format,
-                fault,
-                shared,
-                move |frames| slow.store(cadence.observe(Instant::now(), frames, rate), Ordering::Relaxed),
-                move |data, channels| {
-                    // Only the live stream renders. Never wait on a retiring callback.
-                    if let Ok(mut state) = graph.try_lock() {
-                        state.fill(data, channels);
-                    } else {
-                        data.fill(0.0);
-                    }
-                },
-            )
+            // Only the live stream renders. Never wait on a retiring callback (`Source::Shared`).
+            stream::build_format(device, config, self.format, Source::Shared(Arc::clone(&self.graph)), out, move |frames| {
+                slow.store(cadence.observe(Instant::now(), frames, rate), Ordering::Relaxed)
+            })
         }
 
         /// Open the stream again on the device, with the configuration it opened with or, when the
         /// driver now refuses that buffer size, its default one (see [`buffer_attempts`]); the
         /// stored configuration stays, so a later reopen tries the chosen size first again.
-        fn reopen(&self, fault: &Arc<Fault>, shared: &Arc<Shared>) -> Result<(cpal::Device, cpal::Stream, cpal::StreamConfig), String> {
+        fn reopen(
+            &self,
+            fault: &Arc<Fault>,
+            shared: &Arc<Shared>,
+            load: &Arc<LoadMeter>,
+        ) -> Result<(cpal::Device, cpal::Stream, cpal::StreamConfig), String> {
+            let out = Output {
+                channels: usize::from(self.config.channels),
+                rate: f64::from(self.config.sample_rate),
+                fault,
+                shared,
+                load,
+                width: self.width,
+                feeds: self.feeds.clone(),
+            };
             let host = cpal::host_from_id(self.device_id.host()).map_err(|e| e.to_string())?;
             let device = host.device_by_id(&self.device_id).ok_or_else(|| format!("{} is unavailable", self.device_id))?;
             let mut last = String::new();
             for config in buffer_attempts(self.config) {
-                match self.build_with(&device, config, fault, shared).and_then(|stream| stream.play().map(|()| stream)) {
+                match self.build_with(&device, config, &out).and_then(|stream| stream.play().map(|()| stream)) {
                     Ok(stream) => return Ok((device, stream, config)),
                     Err(e) => {
                         log::info!("idle ASIO reopen on {} with buffer {:?} failed: {e}", self.device_id, config.buffer_size);
@@ -213,10 +223,11 @@ pub(crate) mod native {
             recovery.slow.store(false, Ordering::Relaxed);
             recovery.retry_at = Some(now + Duration::from_secs(3));
             let fault = Arc::new(Fault::default());
-            match recovery.reopen(&fault, &self.shared) {
+            match recovery.reopen(&fault, &self.shared, &self.load) {
                 Ok((device, stream, config)) => {
                     recovery.reopens.reopened(now);
-                    self._stream = Some(stream);
+                    self.device_buffer_running = stream::running_buffer(&stream);
+                    self._stream = Some(Box::new(stream));
                     // The buffer size it runs at now; a shared input opens with it.
                     self.device_buffer = match config.buffer_size {
                         cpal::BufferSize::Fixed(n) => Some(n),
