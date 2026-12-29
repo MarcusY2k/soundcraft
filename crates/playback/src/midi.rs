@@ -1112,6 +1112,8 @@ pub struct MidiInputs {
     backend: backend::Backend,
     /// A given list of port names stands in for the system's (see [`MidiInputs::with_port_names`]).
     stand_in: Option<Vec<String>>,
+    /// Why the stand-in system's MIDI cannot be opened (see [`MidiInputs::set_unavailable`]).
+    stand_in_unavailable: Option<String>,
     /// The ports of the last scan that answered, which the next one that answers is compared with
     /// for [`MidiInputs::take_news`]: a failed scan lists none, and must not hide a device that went
     /// away during it.
@@ -1132,6 +1134,7 @@ impl MidiInputs {
             error: None,
             backend: backend::Backend::default(),
             stand_in: None,
+            stand_in_unavailable: None,
             followed: Vec::new(),
             missing: Vec::new(),
             news: PortNews::default(),
@@ -1152,6 +1155,7 @@ impl MidiInputs {
             error: None,
             backend: backend::Backend::default(),
             stand_in: Some(names),
+            stand_in_unavailable: None,
             followed: Vec::new(),
             missing: Vec::new(),
             news: PortNews::default(),
@@ -1165,6 +1169,15 @@ impl MidiInputs {
     pub fn set_port_names(&mut self, names: Vec<String>) {
         if let Some(n) = &mut self.stand_in {
             *n = names;
+        }
+    }
+
+    /// The MIDI of [`MidiInputs::with_port_names`] cannot be opened, for `reason` (as when the
+    /// system's MIDI service is not there), or can again with `None`; the next
+    /// [`MidiInputs::rescan`] sees it. Nothing happens on inputs that use the system's.
+    pub fn set_unavailable(&mut self, reason: Option<String>) {
+        if self.stand_in.is_some() {
+            self.stand_in_unavailable = reason;
         }
     }
 
@@ -1200,8 +1213,9 @@ impl MidiInputs {
     /// off. True when the list changed.
     pub fn rescan(&mut self) -> bool {
         let before = std::mem::take(&mut self.ports);
-        let found = match &self.stand_in {
-            Some(names) => Ok(names
+        let found = match (&self.stand_in, &self.stand_in_unavailable) {
+            (Some(_), Some(reason)) => Err(unavailable(reason)),
+            (Some(names), None) => Ok(names
                 .iter()
                 .map(|name| {
                     let enabled = !self.disabled.contains(name);
@@ -1210,7 +1224,7 @@ impl MidiInputs {
                     MidiPort { name: name.clone(), enabled, open: enabled }
                 })
                 .collect()),
-            None => self.backend.sync(&self.disabled, &self.feed),
+            (None, _) => self.backend.sync(&self.disabled, &self.feed),
         };
         self.take_scan(before, found)
     }
@@ -1521,6 +1535,11 @@ pub(crate) fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String>
     let found: Vec<(String, String)> = raw.into_iter().enumerate().map(|(i, r)| (i.to_string(), r)).collect();
     assign_names(&mut Vec::new(), &found)
 }
+/// Why there is no MIDI input when the system's MIDI cannot be opened; `reason` is the system's.
+fn unavailable(reason: impl std::fmt::Display) -> String {
+    format!("MIDI is not available: {reason}")
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod backend {
     use super::{FailedPorts, Gate, MidiFeed, MidiPort, assign_names};
@@ -1660,7 +1679,7 @@ mod backend {
 
         impl Scanner {
             pub(super) fn new() -> Result<Scanner, String> {
-                MidiInput::new(CLIENT).map(Scanner).map_err(|e| format!("MIDI is not available: {e}"))
+                MidiInput::new(CLIENT).map(Scanner).map_err(crate::midi::unavailable)
             }
 
             pub(super) fn ports(&self) -> Vec<Port> {
@@ -2429,7 +2448,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_virtual_device_is_found_heard_and_followed_when_it_goes_away() {
-        use midir::os::unix::VirtualOutput;
+        use midir::ext::VirtualOutput;
         use std::time::{Duration, Instant};
         let name = format!("soundcraft-test-{}", std::process::id());
         let device = midir::MidiOutput::new("SoundCraft test device").ok().and_then(|o| o.create_virtual(&name).ok());

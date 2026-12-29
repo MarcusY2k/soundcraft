@@ -15,6 +15,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     super::color_palette::show(app, ctx);
     disk_usage(app, ctx);
     system_usage(app, ctx);
+    super::tuner::show(app, ctx);
     task_manager(app, ctx);
     metadata(app, ctx);
     event_list(app, ctx);
@@ -615,6 +616,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     // The record offset calibrates this machine's interface, not a window layout.
     st.record_offset = app.ui.record_offset;
     st.sends_default = app.ui.sends_default;
+    st.loop_record_new_playlists = app.ui.loop_record_new_playlists;
     st.impulse_folder.clone_from(&app.ui.impulse_folder);
     // How the Workspace window plays files is a way of working, not part of a layout.
     st.workspace_volume = app.ui.workspace_volume;
@@ -626,6 +628,10 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.color_palette_held = app.ui.color_palette_held;
     st.color_palette_target = app.ui.color_palette_target;
     st.color_palette_item = app.ui.color_palette_item;
+    // The tuner's reference and input are preferences, and whether it is open isn't saved.
+    st.tuner_a4 = app.ui.tuner_a4;
+    st.tuner_input = app.ui.tuner_input;
+    st.show_tuner = app.ui.show_tuner;
     // The person's shortcuts are a preference like the theme, and an open Keyboard Shortcuts dialog stays open with
     // what Cancel goes back to.
     st.shortcuts = app.ui.shortcuts.clone();
@@ -774,65 +780,74 @@ fn disk_cache_row(app: &mut SoundApp, ui: &mut egui::Ui) {
 fn midi_event_text(e: &soundcraft_mix::LiveMidi) -> String {
     let ch = e.channel() + 1;
     match e.status & 0xF0 {
-        0x90 if e.data2 > 0 => format!("note {} on, velocity {}, channel {ch}", soundcraft_midi::note_name(e.data1), e.data2),
-        0x80 | 0x90 => format!("note {} off, channel {ch}", soundcraft_midi::note_name(e.data1)),
-        0xA0 => format!("aftertouch {} on note {}, channel {ch}", e.data2, soundcraft_midi::note_name(e.data1)),
-        0xB0 => format!("controller {} = {}, channel {ch}", e.data1, e.data2),
-        0xC0 => format!("program {}, channel {ch}", u16::from(e.data1) + 1),
-        0xD0 => format!("aftertouch {}, channel {ch}", e.data1),
-        0xE0 => format!("pitch bend {}, channel {ch}", (i32::from(e.data2) << 7 | i32::from(e.data1)) - 8192),
+        0x90 if e.data2 > 0 => crate::localized_format!("note {} on, velocity {}, channel {}", soundcraft_midi::note_name(e.data1), e.data2, ch),
+        0x80 | 0x90 => crate::localized_format!("note {} off, channel {}", soundcraft_midi::note_name(e.data1), ch),
+        0xA0 => crate::localized_format!("aftertouch {} on note {}, channel {}", e.data2, soundcraft_midi::note_name(e.data1), ch),
+        0xB0 => crate::localized_format!("controller {} = {}, channel {}", e.data1, e.data2, ch),
+        0xC0 => crate::localized_format!("program {}, channel {}", u16::from(e.data1) + 1, ch),
+        0xD0 => crate::localized_format!("aftertouch {}, channel {}", e.data1, ch),
+        0xE0 => crate::localized_format!("pitch bend {}, channel {}", (i32::from(e.data2) << 7 | i32::from(e.data1)) - 8192, ch),
         0xF0 if e.status == 0xF0 => "System Exclusive (SysEx)".to_string(),
-        _ => format!("message {:#04x}", e.status),
+        _ => crate::localized_format!("message {}", format!("{:#04x}", e.status)),
     }
 }
 
 /// The MIDI inputs of Setup › Playback Engine: every input port with a switch, and on request what
 /// arrives from it, to see that a keyboard gets through.
 fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
-    ui.strong("MIDI inputs");
+    ui.strong(crate::localization::text("MIDI inputs"));
     let Some(m) = &app.midi_inputs else {
-        ui.weak("No audio engine, so MIDI devices are not opened.");
+        ui.weak(crate::localization::text("No audio engine, so MIDI devices are not opened."));
         return;
     };
     if let Some(e) = m.error() {
-        ui.colored_label(ui.visuals().warn_fg_color, e);
+        ui.colored_label(ui.visuals().warn_fg_color, crate::localization::error_text(e));
         return;
     }
     let ports = m.ports().to_vec();
     if ports.is_empty() {
-        ui.weak("No MIDI input device found. Plug one in: it shows up here by itself.");
+        ui.weak(crate::localization::text("No MIDI input device found. Plug one in: it shows up here by itself."));
     }
-    // Per port name: whether its debug readout is shown, and the last message seen from it.
+    // Per port name: whether its debug readout is shown, and the last message seen from it with
+    // its number among all devices. Kept as the message, so the text follows a language switch.
     let debug_id = egui::Id::unique("playback-engine-midi-debug");
-    let mut debug: std::collections::BTreeMap<String, (bool, Option<String>)> = ui.data(|d| d.get_temp(debug_id)).unwrap_or_default();
+    let mut debug: std::collections::BTreeMap<String, (bool, Option<(soundcraft_mix::LiveMidi, u32)>)> =
+        ui.data(|d| d.get_temp(debug_id)).unwrap_or_default();
     let (count, last) = m.feed().activity();
     let dropped = m.feed().dropped();
     if dropped > 0 {
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            format!("{dropped} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released."),
+            crate::localized_format!(
+                "{} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released.",
+                dropped
+            ),
         );
     }
     if let Some(e) = last
         && let Some(from) = m.feed().ports().name(e.port)
     {
-        debug.entry(from.to_string()).or_default().1 = Some(format!("{} (message {count} of all devices)", midi_event_text(&e)));
+        debug.entry(from.to_string()).or_default().1 = Some((e, count));
     }
     // A drag across the switches can change several in one frame: apply each of them.
     let mut toggles = Vec::new();
     egui::Grid::new("pe-midi").num_columns(3).show(ui, |ui| {
         for p in &ports {
             let mut on = p.enabled;
-            if crate::widgets::checkbox(ui, &mut on, &p.name).on_hover_text("Play and record from this device").changed() {
+            if crate::widgets::checkbox(ui, &mut on, &p.name).on_hover_text(crate::localization::text("Play and record from this device")).changed() {
                 toggles.push((p.name.clone(), on));
             }
             match (p.enabled, p.open) {
-                (false, _) => ui.weak("off"),
-                (true, true) => ui.label("connected"),
-                (true, false) => ui.colored_label(ui.visuals().warn_fg_color, "could not be opened"),
+                (false, _) => ui.weak(crate::localization::text("off")),
+                (true, true) => ui.label(crate::localization::text("connected")),
+                (true, false) => ui.colored_label(ui.visuals().warn_fg_color, crate::localization::text("could not be opened")),
             };
             let shown = &mut debug.entry(p.name.clone()).or_default().0;
-            if ui.selectable_label(*shown, "Test").on_hover_text("Show what arrives from this device").clicked() {
+            if ui
+                .selectable_label(*shown, crate::localization::text("Test"))
+                .on_hover_text(crate::localization::text("Show what arrives from this device"))
+                .clicked()
+            {
                 *shown = !*shown;
             }
             ui.end_row();
@@ -845,10 +860,13 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
         let Some((true, seen)) = debug.get(&p.name) else { continue };
         ui.separator();
         ui.label(&p.name);
-        ui.weak(format!("Enabled: {}, open: {}", if p.enabled { "yes" } else { "no" }, if p.open { "yes" } else { "no" }));
+        let yes_no = |b: bool| crate::localization::text(if b { "yes" } else { "no" });
+        ui.weak(crate::localized_format!("Enabled: {}, open: {}", yes_no(p.enabled), yes_no(p.open)));
         ui.weak(match seen {
-            Some(text) => format!("Last received: {text}"),
-            None => "Last received: nothing yet".to_string(),
+            Some((e, n)) => {
+                crate::localized_format!("Last received: {}", crate::localized_format!("{} (message {} of all devices)", midi_event_text(e), n))
+            }
+            None => crate::localization::text("Last received: nothing yet").to_string(),
         });
         // Keep the readout live while it is shown.
         ui.ctx().request_repaint_after_secs(0.1);
@@ -920,6 +938,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                     // Device names belong to a system.
                     draft.output = None;
                     draft.input = None;
+                    draft.extra_outputs.clear();
                 }
             });
             system.response.labelled_by(system_label.id);
@@ -932,6 +951,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localization::text("Output device"));
             device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs));
             ui.end_row();
+            if let Some(sys) = sys {
+                super::more_outputs::choice(app, ui, &mut draft, sys);
+            }
             ui.label(crate::localization::text("Input device"));
             device_combo(ui, "pe-in", "Input device", &mut draft.input, sys.map_or(&[][..], |s| &s.inputs));
             ui.end_row();
@@ -997,12 +1019,13 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                         (None, None) => crate::localization::text("default buffer").to_string(),
                     };
                     let name = open_name(&p.device_name, &p.device_id, app.ui.audio.output.as_deref());
-                    crate::localized_format!("{} · {} Hz · {} ch · {}", name, p.device_rate, p.device_channels, buf)
+                    crate::localized_format!("{} · {} Hz · {} ch · {}", name, p.device_rate, p.main_device_channels, buf)
                 }
             });
             let output = egui::RichText::new(output);
             ui.label(if lost { output.color(ui.visuals().warn_fg_color) } else { output });
             ui.end_row();
+            super::more_outputs::state(app, ui);
             if let Some(note) = buffer_note(app) {
                 ui.label("");
                 ui.label(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color));
@@ -1120,7 +1143,10 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 /// asked to list them);
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
 /// the choice and reopens the devices; `record_offset?` (whole samples within ±96000) sets the
-/// record offset without reopening them. Always returns the choice, the open device (with its `id`, the
+/// record offset without reopening them. `extra_outputs: [{device, first, channels}]` chooses
+/// further output devices (WASAPI): each plays `channels` hardware outputs from `first` (from 0) on;
+/// the open device's `extra_outputs` says how each is doing, and its `outputs` counts all hardware
+/// outputs (`channels`: its own). Always returns the choice, the open device (with its `id`, the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
 /// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size
 /// (`input_buffer_note` for the open input), the `latency` the backend reports for the output
@@ -1164,6 +1190,10 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         };
         changed = true;
     }
+    if let Some(v) = p.get("extra_outputs") {
+        cfg.extra_outputs = super::more_outputs::parse(v)?;
+        changed = true;
+    }
     if changed {
         app.apply_audio_config(cfg)?;
     }
@@ -1173,13 +1203,15 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
             "name": pl.device_name,
             "id": pl.device_id,
             "sample_rate": pl.device_rate,
-            "channels": pl.device_channels,
+            "channels": pl.main_device_channels,
+            "outputs": pl.device_channels,
             "buffer_size": pl.device_buffer,
             "buffer_range": range,
             "buffer_running": pl.device_buffer_running,
             "silent": pl.silent,
             "lost": pl.lost(),
             "pending": pl.output_pending(),
+            "extra_outputs": pl.extra_outputs(),
             "wasapi_mode": pl.wasapi_mode,
             "open_error": pl.open_error,
             "exclusive_pace": crate::control::pace_json(pl.exclusive_pace.as_ref()),
@@ -1210,6 +1242,53 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         out["systems"] = if pending { Value::Null } else { json!(soundcraft_playback::devices::audio_systems()) };
     }
     Ok(out)
+}
+
+/// `setup.midi_studio` in the app: the engine keeps the device names, the reply adds the MIDI input
+/// ports as the system names them (`ports`; on macOS the names given in Audio MIDI Setup), and
+/// `open` (the menu item passes it) opens the system's MIDI studio setup, as Pro Tools' Setup › MIDI
+/// › MIDI Studio does on macOS (Reference Guide p.196). Where the system has none, it says so.
+pub fn midi_studio_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    let open = p.get("open").and_then(Value::as_bool).unwrap_or(false);
+    // A refused open changes nothing: check before the engine stores the names.
+    if open && app.services.open_midi_studio.is_none() {
+        let message = crate::localization::text(
+            "MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them.",
+        )
+        .to_string();
+        app.ui.status = message.clone();
+        return Err(message);
+    }
+    let mut stored = p.clone();
+    if let Some(map) = stored.as_object_mut() {
+        map.remove("open");
+    }
+    let mut reply = app.engine.execute("setup.midi_studio", &stored).map_err(|e| e.to_string())?;
+    let ports: Vec<String> = app.midi_inputs.as_ref().map(|m| m.ports().iter().map(|port| port.name.clone()).collect()).unwrap_or_default();
+    reply["ports"] = json!(ports);
+    reply["opened"] = Value::Null;
+    if !open {
+        return Ok(reply);
+    }
+    let Some(open_studio) = app.services.open_midi_studio.as_ref() else {
+        return Ok(reply);
+    };
+    match open_studio() {
+        Ok(name) => {
+            app.ui.status = crate::localized_format!(
+                "{} opened: name your MIDI devices in its MIDI Studio window (Window > Show MIDI Studio). SoundCraft lists MIDI ports by the names the system reports.",
+                name
+            );
+            reply["opened"] = json!(name);
+            Ok(reply)
+        }
+        Err(error) => {
+            let message = crate::localized_format!("Could not open the system's MIDI studio setup: {}", error);
+            app.ui.status = message.clone();
+            Err(message)
+        }
+    }
 }
 
 /// The latency the backend reports for the open output and input, each as (frames at that
@@ -1380,7 +1459,9 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
             let main_label = ui.label(crate::localization::text("Main output"));
             let format =
                 egui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
-                    for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=16).contains(&f.channels())) {
+                    for f in
+                        soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=soundcraft_mix::MAX_MAIN_CHANNELS).contains(&f.channels()))
+                    {
                         if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
                             let _ = io_run(app, ui.ctx(), "setup.main_format", json!({"format": f.label()}));
                         }
@@ -1466,6 +1547,7 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
         let name = (1..=paths.len() + busses.len() + 1).map(|index| format!("Output {index}")).find(|name| !taken(name));
         if let Some(name) = name {
             let first = (0..channels)
+                .filter(|channel| super::more_outputs::confirmed(app, *channel, 1))
                 .find(|channel| {
                     !paths.iter().any(|path| {
                         let first = usize::from(path.first_channel);
@@ -1507,7 +1589,9 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                     egui::ComboBox::from_id_salt(("output_format", index))
                         .selected_text(crate::localization::text(format.label()))
                         .show_ui(ui, |ui| {
-                            for option in ChannelFormat::ALL.into_iter().filter(|option| (1..=16).contains(&option.channels())) {
+                            for option in
+                                ChannelFormat::ALL.into_iter().filter(|option| (1..=soundcraft_mix::MAX_CHANNELS).contains(&option.channels()))
+                            {
                                 ui.selectable_value(&mut format, option, crate::localization::text(option.label()));
                             }
                         })
@@ -1515,6 +1599,9 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                         .labelled_by(format_label.id);
                 }
                 let mut first = usize::from(path.first_channel) + 1;
+                // The main mix plays on the main device.
+                let main = app.player.as_ref().map_or(0, |player| usize::from(player.main_device_channels));
+                let channels = if index == 0 { main } else { channels };
                 let max_first = if channels == 0 { 1024 } else { channels.saturating_sub(format.channels()).saturating_add(1) };
                 let upper = max_first.max(first);
                 let channel = crate::widgets::named_text_field(
@@ -1529,8 +1616,16 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                     let _ = io_run(app, ui.ctx(), "setup.io", args);
                 }
                 ui.horizontal(|ui| {
-                    if channels > 0 && first - 1 + format.channels() > channels && (index != 0 || first > 1) {
+                    let fits = if index == 0 {
+                        channels == 0 || first == 1 || first - 1 + format.channels() <= channels
+                    } else {
+                        super::more_outputs::connected(app, first - 1, format.channels())
+                    };
+                    if !fits {
                         ui.label(crate::localization::text(if index == 0 { "Playing from channel 1" } else { "Unavailable" }));
+                    } else if index != 0 && !super::more_outputs::confirmed(app, first - 1, format.channels()) {
+                        // Its device was asked for but has not answered yet: it may still be refused.
+                        ui.label(crate::localization::text("Opening"));
                     }
                     if index != 0 {
                         let delete = ui.small_button(crate::localization::text("Delete"));
@@ -1820,6 +1915,7 @@ mod buffer_choice_tests {
             id: String::new(),
             is_default: true,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![48_000],
             rate_ranges: vec![],
             buffer_min: Some(80),

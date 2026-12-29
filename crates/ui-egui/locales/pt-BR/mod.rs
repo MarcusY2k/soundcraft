@@ -306,6 +306,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Title" => "Título",
         "Track Color" => "Cor da faixa",
         "Track Height" => "Altura da faixa",
+        "Track height" => "Altura da faixa",
+        "Track height for {name}" => "Altura da faixa {name}",
         "Track options" => "Opções da faixa",
         "Track tint in the Edit window" => "Tonalidade das faixas na janela Edit",
         "Tracks" => "Faixas",
@@ -350,6 +352,33 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "No engine" => "Sem mecanismo de áudio",
         "default buffer" => "buffer padrão",
+        "MIDI inputs" => "Entradas MIDI",
+        "No audio engine, so MIDI devices are not opened." => "Sem mecanismo de áudio, os dispositivos MIDI não são abertos.",
+        "No MIDI input device found. Plug one in: it shows up here by itself." => {
+            "Nenhum dispositivo de entrada MIDI encontrado. Conecte um: ele aparece aqui sozinho."
+        }
+        "{} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released." => {
+            "{} evento(s) MIDI chegaram mais rápido do que podiam ser tocados e foram descartados; as notas sustentadas desse dispositivo foram liberadas."
+        }
+        "{} (message {} of all devices)" => "{} (mensagem {} de todos os dispositivos)",
+        "Play and record from this device" => "Tocar e gravar a partir deste dispositivo",
+        "connected" => "conectado",
+        "could not be opened" => "não pôde ser aberto",
+        "Test" => "Testar",
+        "Show what arrives from this device" => "Mostrar o que chega deste dispositivo",
+        "yes" => "sim",
+        "no" => "não",
+        "Enabled: {}, open: {}" => "Ativado: {}, aberto: {}",
+        "Last received: {}" => "Último recebido: {}",
+        "Last received: nothing yet" => "Último recebido: nada ainda",
+        "note {} on, velocity {}, channel {}" => "nota {} ligada, velocidade {}, canal {}",
+        "note {} off, channel {}" => "nota {} desligada, canal {}",
+        "aftertouch {} on note {}, channel {}" => "aftertouch {} na nota {}, canal {}",
+        "controller {} = {}, channel {}" => "controlador {} = {}, canal {}",
+        "program {}, channel {}" => "programa {}, canal {}",
+        "aftertouch {}, channel {}" => "aftertouch {}, canal {}",
+        "pitch bend {}, channel {}" => "pitch bend {}, canal {}",
+        "message {}" => "mensagem {}",
         "Device default ({} samples)" => "Padrão do dispositivo ({} amostras)",
         "The audio settings were changed outside this window; your unapplied changes were replaced." => {
             "As configurações de áudio foram alteradas fora desta janela; suas alterações não aplicadas foram substituídas."
@@ -637,6 +666,13 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "MIDI Live Mode" => "Modo MIDI ao vivo",
         "MIDI Operations Window" => "Janela de operações MIDI",
         "MIDI Studio..." => "Estúdio MIDI...",
+        "MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them." => {
+            "O Estúdio MIDI ainda não está disponível neste sistema: o SoundCraft lista os dispositivos MIDI pelos nomes que o sistema lhes dá."
+        }
+        "{} opened: name your MIDI devices in its MIDI Studio window (Window > Show MIDI Studio). SoundCraft lists MIDI ports by the names the system reports." => {
+            "{} aberto: dê nomes aos seus dispositivos MIDI na janela MIDI Studio (Window > Show MIDI Studio). O SoundCraft lista as portas MIDI pelos nomes que o sistema informa."
+        }
+        "Could not open the system's MIDI studio setup: {}" => "Não foi possível abrir a configuração de estúdio MIDI do sistema: {}",
         "MIDI Thru" => "MIDI Thru",
         "MIDI Track Offsets" => "Deslocamentos de faixa MIDI",
         "MIDI..." => "MIDI...",
@@ -1000,6 +1036,21 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "change velocity" => "alterar velocidade",
         "flatten performance" => "consolidar execução",
         "restore performance" => "restaurar execução",
+        "humanize" => "humanizar",
+        "Humanize" => "Humanizar",
+        "Humanize…" => "Humanizar…",
+        "Humanize all notes in the clip" => "Humanizar todas as notas do clipe",
+        "Humanize 1 selected note" => "Humanizar 1 nota selecionada",
+        "Humanize {n} selected notes" => "Humanizar {n} notas selecionadas",
+        "Humanized 1 note." => "1 nota humanizada.",
+        "Humanized {n} notes." => "{n} notas humanizadas.",
+        "New Variation" => "Nova variação",
+        "Try another random pattern with the same amounts" => "Experimentar outro padrão aleatório com as mesmas quantidades",
+        "Set velocity, timing or duration above 0." => "Defina velocidade, tempo ou duração acima de 0.",
+        "Add random variation to velocity, timing and duration" => "Adicionar variação aleatória à velocidade, ao tempo e à duração",
+        "Timing" => "Tempo",
+        " ticks" => " ticks",
+        "960 ticks = one quarter note" => "960 ticks = uma semínima",
         "start bpm " => "andamento inicial ",
         "end bpm " => "andamento final ",
         "Identify beat bars" => "Compassos para identificar a batida",
@@ -1631,7 +1682,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "invert" => "Inverter",
         "{sr} Hz{note}" => "{sr} Hz{note}",
         "Autosave failed: {e}" => "Falha ao salvar automaticamente: {e}",
-        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)" => "Bounce concluído: {} (pico {:.1} dBFS, {:.1} LUFS)",
+        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)" => {
+            "Bounce concluído: {} (pico {:.1} dBFS, {:.1} LUFS, pico real {:.1} dBTP)"
+        }
         "Cannot play: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine." => {
             "Não foi possível reproduzir: “{name}” não está em execução. Use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
         }
@@ -1884,6 +1937,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Enable GPU Processing" => "Ativar o processamento por GPU",
         "Enable Session File Auto Backup" => "Ativar o backup automático do arquivo da sessão",
         "Enable Track Notes Dialog" => "Ativar o diálogo de notas da pista",
+        "Czech" => "Tcheco",
         "English" => "Inglês",
         "Portuguese (Brazil)" => "Português (Brasil)",
         "French" => "Francês",
@@ -2280,6 +2334,9 @@ error_templates! {
     "MIDI file: more than {n} tracks" => "arquivo MIDI: mais de {n} pistas",
     "MIDI track {n}: longer than 24 hours" => "pista MIDI {n}: mais longa que 24 horas",
     "none of the requested tracks hold MIDI" => "nenhuma das pistas pedidas contém MIDI",
+    "MIDI is not available: {why}" => "MIDI não está disponível: {why}",
+    "the system's MIDI service failed" => "o serviço MIDI do sistema falhou",
+    "MIDI devices are not supported on this system yet" => "dispositivos MIDI ainda não são suportados neste sistema",
     "Clips/Markers is available only for Grid" => "Clipes/Marcadores só está disponível para Grade",
     "Grid mode always snaps" => "o modo Grade sempre alinha",
     "Shuffle is locked" => "o Shuffle está bloqueado",
@@ -2347,7 +2404,7 @@ error_templates! {
     "`{k}` must be a whole number from 0 to {max}" => "`{k}` deve ser um número inteiro de 0 a {max}",
     "`{k}` must be text" => "`{k}` deve ser texto",
     "`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)" => "`{name}` é um plugin hospedado; o AudioSuite só executa plugins internos (engine.plugins)",
-    "`{path}` has no track named `{n}`" => "`{path}` não tem uma pista chamada `{n}`",
+    "`{path}` has no track named `{name}`" => "`{path}` não tem uma pista chamada `{name}`",
     "`{plugin}` has no parameter `{k}`" => "`{plugin}` não tem o parâmetro `{k}`",
     "`{plugin}` is not an instrument" => "`{plugin}` não é um instrumento",
     "`{name}` has more than a day of clips to scan" => "`{name}` tem mais de um dia de clipes para analisar",

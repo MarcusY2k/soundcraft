@@ -235,6 +235,39 @@ fn an_inactive_record_enabled_audio_track_does_not_stop_a_midi_pass() {
     assert!(h.state().recorder.is_none());
 }
 
+/// A session with a basic folder holding an instrument track, saved and reopened. A record
+/// pass with the instrument track and the folder record-enabled is a MIDI one: the folder records
+/// no audio (`plan_takes` leaves it out), so it must not send the pass down the audio path, which
+/// this app (no audio engine) would refuse.
+#[test]
+fn a_record_enabled_basic_folder_does_not_stop_a_midi_pass_after_reopening() {
+    let (mut h, synth, _) = recording_harness();
+    let s = h.state_mut().engine.session_mut();
+    let folder = s.add_track(soundcraft_model::TrackKind::BasicFolder, soundcraft_model::ChannelFormat::Stereo, Some("Keys Folder"));
+    s.track_mut(soundcraft_model::TrackId(synth)).unwrap().folder = Some(folder);
+    let dir = std::env::temp_dir().join(format!("soundcraft-armed-basic-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Folder.scraft");
+    let path = path.to_str().unwrap();
+    h.state_mut().run("session.save_as", serde_json::json!({"path": path})).unwrap();
+    h.state_mut().run("session.open", serde_json::json!({"path": path})).unwrap();
+    h.run_steps(2);
+    let s = h.state().engine.session();
+    let folder = s.tracks.iter().find(|t| t.name == "Keys Folder").expect("the folder comes back");
+    assert_eq!(folder.kind, soundcraft_model::TrackKind::BasicFolder);
+    let folder = folder.id;
+    assert_eq!(s.track(soundcraft_model::TrackId(synth)).and_then(|t| t.folder), Some(folder), "the instrument track is still in it");
+    arm(&mut h, synth, true);
+    // Record enable is live state, not saved: arm the folder as a session holding that state would.
+    h.state_mut().engine.session_mut().track_mut(folder).unwrap().mixer.record_arm = true;
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
+    assert!(h.state().recorder.is_none(), "a MIDI pass opens no audio input");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_midi_pass_does_not_start_while_the_previous_one_is_unconfirmed() {
     let (mut h, synth, vox) = recording_harness();
@@ -268,6 +301,22 @@ fn a_midi_pass_does_not_start_while_the_previous_one_is_unconfirmed() {
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
 }
 
+/// With only a basic folder record-enabled there is nothing to record, whatever is connected: the
+/// refusal says so instead of blaming a missing MIDI device.
+#[test]
+fn a_pass_with_only_a_basic_folder_record_enabled_does_not_blame_the_midi_device() {
+    let (mut h, _, _) = recording_harness();
+    let s = h.state_mut().engine.session_mut();
+    let folder = s.add_track(soundcraft_model::TrackKind::BasicFolder, soundcraft_model::ChannelFormat::Stereo, Some("Folder"));
+    s.track_mut(folder).unwrap().mixer.record_arm = true;
+    h.run_steps(2);
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    let status = &h.state().ui.status;
+    assert!(!h.state().engine.transport.recording);
+    assert!(status.starts_with("Cannot record: ") && status.contains("Basic Folder") && !status.contains("MIDI input device"), "{status}");
+}
+
 #[test]
 fn sysex_sent_after_a_pass_that_was_not_waited_for_is_not_kept() {
     let (mut h, synth, _) = recording_harness();
@@ -298,6 +347,59 @@ fn a_midi_pass_without_a_connected_device_says_so() {
     h.run_steps(3);
     assert!(!h.state().engine.transport.recording);
     assert!(h.state().ui.status.contains("no MIDI input device is connected"), "{}", h.state().ui.status);
+}
+
+/// The MIDI inputs section speaks the interface's language, like the rest of the Playback Engine (#1751).
+#[test]
+fn the_midi_inputs_section_is_translated() {
+    let mut h = harness(&[]);
+    let shows = |h: &Harness<'_, SoundApp>, label: &str| h.query_all_by_label(label).count() > 0;
+    assert!(shows(&h, "MIDI inputs"), "English first");
+    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
+    h.run_steps(3);
+    for shown in ["Entradas MIDI", "conectado", "Testar"] {
+        assert!(shows(&h, shown), "{shown} in pt-BR");
+    }
+    for english in ["MIDI inputs", "connected", "Test"] {
+        assert!(!shows(&h, english), "{english} left in English");
+    }
+}
+
+/// When the system's MIDI cannot be opened, the section says so in the interface's language too;
+/// the system's own reason is shown as it comes.
+#[test]
+fn the_midi_unavailable_line_is_translated() {
+    let mut h = harness(&[]);
+    let m = h.state_mut().midi_inputs.as_mut().unwrap();
+    m.set_unavailable(Some("no MIDI service".to_string()));
+    m.rescan();
+    h.run_steps(3);
+    let shows = |h: &Harness<'_, SoundApp>, label: &str| h.query_all_by_label(label).count() > 0;
+    assert!(shows(&h, "MIDI is not available: no MIDI service"), "English first");
+    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
+    h.run_steps(3);
+    assert!(shows(&h, "MIDI não está disponível: no MIDI service"), "in pt-BR");
+    assert!(!shows(&h, "MIDI is not available: no MIDI service"), "left in English");
+}
+
+/// A device's last message follows a language switch even when another device sent the newest one.
+#[test]
+fn a_device_readout_follows_the_language_without_a_new_message() {
+    let mut h = harness(&[]);
+    for n in 0..2 {
+        h.query_all_by_label("Test").nth(n).unwrap().click();
+        h.run_steps(2);
+    }
+    let feed = std::sync::Arc::clone(h.state().midi_inputs.as_ref().unwrap().feed());
+    feed.receive(feed.ports().assign("Keys"), &[0x92, 60, 100]);
+    h.run_steps(2);
+    feed.receive(feed.ports().assign("Drum Pad"), &[0xB0, 7, 64]);
+    h.run_steps(2);
+    h.get_by_label("Last received: note C3 on, velocity 100, channel 3 (message 1 of all devices)");
+    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
+    h.run_steps(3);
+    h.get_by_label("Último recebido: nota C3 ligada, velocidade 100, canal 3 (mensagem 1 de todos os dispositivos)");
+    h.get_by_label("Último recebido: controlador 7 = 64, canal 1 (mensagem 2 de todos os dispositivos)");
 }
 
 /// `setup.midi_input_devices` (Setup › MIDI › MIDI Input Devices…, and what agents call) switches

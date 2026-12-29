@@ -319,11 +319,32 @@ impl SoundApp {
     /// replacement should clear it.
     pub(crate) fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
         let refused = matches!(e, soundcraft_engine::EngineError::Disabled(_, why) if why == soundcraft_engine::record_safe::REFUSAL);
-        self.ui.say(if refused { crate::solo_mute::record_safe_refusal().to_string() } else { crate::localization::error_text(&e.to_string()) });
+        let text = if refused { crate::solo_mute::record_safe_refusal().to_string() } else { crate::localization::error_text(&e.to_string()) };
+        self.show_command_error_text(id, text);
         // Only track bad arguments to edit commands. Device, I/O, and replacement errors keep their own lifetime.
         let document_error =
             matches!(e, soundcraft_engine::EngineError::BadParams(..)) && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
         self.document_command_status = document_error.then(|| self.ui.status.clone());
+    }
+
+    /// Shows `text`, why the command `id` failed, in the status line, where screen readers hear it, until another
+    /// message replaces it or `id` next succeeds: an error that outlived the cause would say the command still fails.
+    pub(crate) fn show_command_error_text(&mut self, id: &str, text: String) {
+        self.ui.say(text.clone());
+        self.ui.status_error = Some((id.to_owned(), text));
+    }
+
+    /// The command `id` succeeded: takes its error off the status line if the line still shows it.
+    /// Any other message stays.
+    fn clear_command_error(&mut self, id: &str) {
+        if let Some((failed, text)) = &self.ui.status_error
+            && failed == id
+        {
+            if *text == self.ui.status {
+                self.ui.status.clear();
+            }
+            self.ui.status_error = None;
+        }
     }
 
     /// Why `id` can't run while a session is being opened, if it can't.
@@ -494,6 +515,23 @@ impl SoundApp {
         Ok(())
     }
 
+    /// New tracks count their inputs up only as far as the interface goes, so `track.new` is told how many it has.
+    /// The count is the open input's, or a cached answer probed off the UI thread (`input_width`): the audio driver
+    /// is never asked synchronously on startup, device changes, or during an edit, as it can stall. While neither is
+    /// known, a background probe starts and the command counts as without a device. Only audio tracks take a
+    /// hardware input, so no other kind is told.
+    fn count_device_inputs(&mut self, id: &str, params: &Value) {
+        let audio = |row: &Value| {
+            row.get("kind")
+                .and_then(Value::as_str)
+                .is_none_or(|kind| soundcraft_model::TrackKind::from_id(kind) == Some(soundcraft_model::TrackKind::Audio))
+        };
+        if id == "track.new" && params.get("rows").and_then(Value::as_array).map_or_else(|| audio(params), |rows| rows.iter().any(audio)) {
+            let channels = self.probe_input_width();
+            self.engine.device_inputs = (channels > 0).then_some(channels);
+        }
+    }
+
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         // Every direct control command takes this path. Do not let one adopt media or open
@@ -524,6 +562,7 @@ impl SoundApp {
             self.settle_take_tail();
             return self.run_detached_export(id, &params);
         }
+        self.count_device_inputs(id, &params);
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
         // automation that goes with it): a drag in progress drops nothing after either.
         if matches!(id, "edit.undo" | "edit.redo") {
@@ -590,6 +629,7 @@ impl SoundApp {
         let sources_before = self.engine.session().sources.len();
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
+                self.clear_command_error(id);
                 self.hand_off_audition(id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
                 self.note_fingering(id, &params, &v);
@@ -605,6 +645,7 @@ impl SoundApp {
                     self.queue_restored_send_pre_fader(&before);
                     self.show_restored_params(&before);
                     self.announce_restored_group_suspension(&before);
+                    self.end_undone_rides();
                     crate::mix_window::follow_stopped_levels(self, result == "undone");
                 }
                 #[cfg(any(unix, windows))]
@@ -751,7 +792,8 @@ impl SoundApp {
         }
     }
 
-    /// The zoom commands centre the insertion point on the timeline, whose width only the window knows.
+    /// The zoom commands centre the playhead while playing, else the insertion point, on the timeline, whose width
+    /// only the window knows.
     fn add_timeline_width(&self, id: &str, params: &mut Value) {
         let [x0, _, x1, _] = self.edit_layout.timeline;
         if matches!(id, "view.zoom_in" | "view.zoom_out" | "view.zoom_by")

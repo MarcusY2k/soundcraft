@@ -33,6 +33,13 @@ The switches are app preferences: they are kept on this computer, for every sess
 device that was switched off stays off the next time it is plugged in. They are not part of the
 session file.
 
+Devices are listed by the names the system gives them. On macOS, **Setup › MIDI › MIDI Studio…**
+opens Audio MIDI Setup: in its MIDI Studio window (**Window › Show MIDI Studio** if it is not
+showing) you can add the instruments connected to a MIDI interface and name them. SoundCraft
+lists each port by the name macOS reports for it (its display name, which reflects that setup).
+Windows and Linux have no such app, and SoundCraft has
+no MIDI Studio window of its own yet: there the menu item says so.
+
 ## 2. Choose what a track listens to
 
 A MIDI or instrument track listens to **all devices on all channels** until told otherwise; its
@@ -61,10 +68,10 @@ Scripts and agents set the same thing with the `track.input` command. The input 
 {"command": "track.input", "params": {"tracks": [3], "input": "MIDI:10:Drum Pad"}}
 ```
 
-The device name is the one shown in Setup › Playback Engine. A channel outside 1–16 means every
-channel. An audio input or a bus is refused on these tracks, and they keep the input they had. To
-hear a hardware synth, put the audio input it is plugged into on an audio track and switch that
-track's input monitor on.
+The device name is the one shown in Setup › Playback Engine. The channel must be 1-16 or `*`;
+a malformed MIDI input is refused and leaves the track unchanged. An audio input or a bus is
+refused on these tracks, and they keep the input they had. To hear a hardware synth, put the audio
+input it is plugged into on an audio track and switch that track's input monitor on.
 
 ## 3. Play
 
@@ -202,7 +209,13 @@ Notes are not affected.
 
 `ui.inspect` reports `midi_inputs` (name, enabled, open), `midi_events` (messages received so
 far; each delivery of a SysEx message counts, so the number keeps moving during a long dump) and
-`midi_events_dropped`. See [control-protocol.md](control-protocol.md).
+`midi_events_dropped`.
+
+`setup.midi_studio` replies with the `devices` names kept in the session (a list it stores,
+nothing more). In the desktop app the reply also has `ports`, the MIDI input ports as the system
+names them, and `opened`; a headless query returns `devices` only. With `{"open": true}`, as the
+menu item does, it opens Audio MIDI Setup on macOS (`opened` names it); elsewhere, or without the
+desktop app, it fails with the reason. See [control-protocol.md](control-protocol.md).
 
 `setup.midi_input_devices {"enable": [names], "disable": [names]}` switches devices as the
 checkboxes do; the reply lists each device's `name`, `enabled` and `open`.
