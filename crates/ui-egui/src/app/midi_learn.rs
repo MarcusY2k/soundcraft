@@ -19,6 +19,24 @@ impl SoundApp {
         }
     }
 
+    /// Wakes the UI for a controller's input, follows the Escape that cancels a learn, and asks for the frame
+    /// where a held move expires.
+    pub(super) fn follow_midi_learn(&mut self, ctx: &egui::Context) {
+        if let Some(input) = &self.midi_inputs {
+            input.feed().set_control_wake({
+                let ctx = ctx.clone();
+                move || ctx.request_repaint()
+            });
+        }
+        self.note_midi_learn_escape(ctx);
+        if self.service_midi_learn() {
+            ctx.request_repaint();
+        }
+        if let Some(deadline) = self.midi_moves.iter().map(|(_, deadline)| *deadline).min_by(f64::total_cmp) {
+            ctx.request_repaint_after_secs((deadline - self.uptime).max(0.0) as f32);
+        }
+    }
+
     /// Whether the continuous turn has ended: no move is still held, and no queued value arrived
     /// soon enough after the last one to carry it on. A stalled frame outlives the held moves of
     /// a turn that never paused.
@@ -488,7 +506,11 @@ mod tests {
             let pans = points(&app, AutoParam::Pan(0));
             let sends = points(&app, AutoParam::SendLevel(0));
             assert!(volumes > 0 && pans > 0 && sends > 0);
+            // The pass after the release interval writes a Touch lane's glide back to its curve; after it, Touch writes
+            // nothing more.
             frame(&mut app, 400);
+            let (volumes, pans, sends) = (points(&app, AutoParam::Volume), points(&app, AutoParam::Pan(0)), points(&app, AutoParam::SendLevel(0)));
+            frame(&mut app, 50);
             assert_eq!(points(&app, AutoParam::Volume) > volumes, mode != "touch");
             assert_eq!(points(&app, AutoParam::Pan(0)) > pans, mode != "touch");
             assert_eq!(points(&app, AutoParam::SendLevel(0)) > sends, mode != "touch");
@@ -550,6 +572,7 @@ mod tests {
         assert_eq!(midi_learn::bindings(app.engine.session()).count(), 1);
         app.start_midi_learn(target).unwrap();
         let ctx = egui::Context::default();
+        crate::framework::install_headless_linux(&ctx);
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Key {
             key: egui::Key::Escape,
@@ -558,7 +581,9 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         });
-        for raw in [egui::RawInput::default(), input] {
+        for mut raw in [egui::RawInput::default(), input] {
+            app.raw_input_hook(&ctx, &mut raw);
+            app.before_input(&ctx, &raw);
             let mut out = ctx.run_ui(raw, |ui| {
                 app.logic(ui.ctx());
                 app.ui(ui);
@@ -576,6 +601,7 @@ mod tests {
         let target = Target { track: id, parameter: Parameter::Pan(0) };
         let original = app.engine.session().track(id).unwrap().mixer.volume_db;
         let ctx = egui::Context::default();
+        crate::framework::install_headless_linux(&ctx);
         let escape = || {
             let mut input = egui::RawInput::default();
             input.events.push(egui::Event::Key {
@@ -587,7 +613,9 @@ mod tests {
             });
             input
         };
-        let pass = |app: &mut SoundApp, raw| {
+        let pass = |app: &mut SoundApp, mut raw| {
+            app.raw_input_hook(&ctx, &mut raw);
+            app.before_input(&ctx, &raw);
             let mut out = ctx.run_ui(raw, |ui| {
                 app.logic(ui.ctx());
                 app.ui(ui);
@@ -785,9 +813,12 @@ mod tests {
             let touched = points(&app, 1);
             assert!(touched > 0);
             app.pointer_down = false;
+            // The pass that sees the release writes a Touch lane's glide back to its curve; after it, Touch writes nothing.
+            frame(&mut app);
+            let released = points(&app, 1);
             frame(&mut app);
             assert_eq!(points(&app, 0) > 0, mode == "write");
-            assert_eq!(points(&app, 1) > touched, mode != "touch");
+            assert_eq!(points(&app, 1) > released, mode != "touch");
         }
     }
 
@@ -863,6 +894,8 @@ mod tests {
         assert!(points(&app) > returned, "the new MIDI move latched the send again");
         app.run("mix.send", json!({"track":id,"slot":0,"bus":"Other"})).unwrap();
         app.run("mix.send", json!({"track":id,"slot":0,"bus":"FX"})).unwrap();
+        // The pass that sees the release writes the lane's glide back to its curve; after it nothing more is written.
+        frame(&mut app);
         let returned = points(&app);
         for _ in 0..3 {
             frame(&mut app);
@@ -891,7 +924,9 @@ mod tests {
         assert_ne!(last(&app), Some(pan(110)), "the second move lands between automation samples");
         app.run("transport.stop", json!({})).unwrap();
         frame(&mut app, 10);
-        assert_eq!(last(&app), Some(pan(110)), "Stop writes the pan's final value");
+        // The lane holds the pan's final value at Stop, and steps back to the curve from before the pass just after it.
+        let held = app.engine.session().track(id).unwrap().lane(&AutoParam::Pan(0)).unwrap().points.iter().rev().nth(1).map(|p| p.value);
+        assert_eq!(held, Some(pan(110)), "Stop writes the pan's final value");
         assert!(app.touched_pans.is_empty());
     }
 
