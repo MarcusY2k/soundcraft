@@ -65,20 +65,26 @@ pub(crate) fn command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde
     Ok(json!({"value": app.extra.show_ui_customization, "section": shown}))
 }
 
-pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
+/// Returns whether the pointer is still held in Appearance, which can have a window of its own (`os_dialog`): the
+/// interface scale waits for its release.
+pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) -> bool {
     let mut open = app.extra.show_ui_customization;
     if !open {
-        return;
+        return false;
     }
-    let shown = egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
+    let mut held = false;
+    let (size, min) = (vec2(700.0, 540.0), vec2(520.0, 380.0));
+    let window = egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
         .id(egui::Id::unique("Appearance"))
-        .open(&mut open)
-        .default_size(vec2(700.0, 540.0))
-        .min_size(vec2(520.0, 380.0))
-        .resizable(true)
-        .show(ctx, |ui| body(app, ui));
-    crate::panels::escape_window(ctx, &shown, &mut open);
+        .default_size(size)
+        .min_size(min)
+        .resizable(true);
+    crate::os_dialog::tool(ctx, window, &mut open, "Appearance", crate::os_dialog::Size::Free(size, min), |ui| {
+        held = ui.input(|i| i.focused && i.pointer.any_down());
+        body(app, ui);
+    });
     app.extra.show_ui_customization = open;
+    open && held
 }
 
 fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
@@ -404,7 +410,7 @@ fn set(app: &mut SoundApp, ctx: &egui::Context, mode: Mode, token: ColorToken, c
 
 /// The ready-made looks, each with its background, panel, text and accent in the mode on show.
 fn look_picker(app: &mut SoundApp, ui: &mut egui::Ui) {
-    const SHOWN: [ColorToken; 4] = [ColorToken::SurfaceBackground, ColorToken::SurfacePanel, ColorToken::TextNormal, ColorToken::AccentSolid];
+    const SHOWN: [ColorToken; 4] = [ColorToken::SurfaceBackground, ColorToken::SurfacePanel, ColorToken::TextNormal, ColorToken::AccentIndicator];
     const SWATCH: f32 = 12.0;
     let mode = crate::look::showing();
     let own = crate::theme::builtin_tokens(mode);
@@ -643,7 +649,7 @@ mod tests {
         app.run("ui.set", json!({"custom_look": app.ui.custom_look.clone()})).unwrap();
         assert!(app.extra.look.drafts.contains_key(&panel));
         let mut other = app.ui.custom_look.clone();
-        other.set(Mode::Dark, ColorToken::AccentSolid, Some(egui::Color32::from_rgb(1, 2, 3)));
+        other.set(Mode::Dark, ColorToken::AccentIndicator, Some(egui::Color32::from_rgb(1, 2, 3)));
         app.run("ui.set", json!({"custom_look": other})).unwrap();
         assert!(app.extra.look.drafts.is_empty());
     }
