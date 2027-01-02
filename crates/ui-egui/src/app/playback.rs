@@ -102,6 +102,8 @@ struct EndedPass {
     skipped: bool,
     /// As [`TakeEnd::followed`](crate::TakeEnd::followed).
     followed: Option<((Range, Range), Range)>,
+    /// What the pass does with a take over an edit-locked clip.
+    over_edit_locked: soundcraft_engine::io::OverEditLocked,
 }
 
 /// A pass whose files a thread is finishing, and where it says it is done.
@@ -248,6 +250,7 @@ fn ends_preview(r: &TransportRequest) -> bool {
             | R::PlayRange(_)
             | R::PlayFrom(_)
             | R::PlaySelection
+            | R::AuditionRange(_)
             | R::HalfSpeed
             | R::ResetSession
     )
@@ -265,9 +268,10 @@ impl SoundApp {
         (fresh && !self.engine.session().tracks.iter().any(|t| t.mixer.record_arm)).then_some(why)
     }
 
-    /// Current transport position (playhead while playing, else where Play starts).
+    /// Current transport position (playhead while playing or paused, else where Play starts).
+    /// A pause ends when the selection that is played changes: a click then moves the position with it.
     pub fn position(&self) -> Samples {
-        if self.engine.transport.playing { self.engine.transport.position } else { soundcraft_engine::playback_range(self.engine.session()).start }
+        self.engine.transport_position()
     }
 
     /// Move the edit insertion point to `at`, and the playhead with it while the edit and timeline selections are linked.
@@ -409,6 +413,7 @@ impl SoundApp {
             self.refuse_start();
             return;
         }
+        self.auditioning = false;
         // A manual value entered while stopped is the static fader level. Once playback starts,
         // Read automation takes control again.
         self.stopped_volume_overrides.clear();
@@ -469,6 +474,9 @@ impl SoundApp {
         self.play_end = end;
         self.pass_ended = false;
         self.engine.transport.playing = true;
+        self.engine.transport.paused = false;
+        self.engine.transport.paused_selection = None;
+        self.paused_play_range = None;
         // Playing is acting on what the status line said about the audio devices: MIDI news may replace it again.
         self.audio_problem = None;
         self.engine.transport.position = from;
@@ -498,6 +506,14 @@ impl SoundApp {
             let waiting = std::mem::take(&mut self.engine.transport_requests);
             crate::panels::midi_editor::audition_cancelled(self, &waiting);
             self.engine.transport_requests = waiting;
+        }
+    }
+
+    fn start_audition(&mut self, range: Range) {
+        if !self.is_playing() && !self.engine.transport.recording {
+            self.start_play(range.start, Some(range.end), None);
+            // A start on a lost output is refused.
+            self.auditioning = self.is_playing();
         }
     }
 
@@ -555,7 +571,18 @@ impl SoundApp {
         self.play_loop = None;
         self.play_end = None;
         self.post_roll_take = None;
+        self.engine.transport.paused = false;
+        self.engine.transport.paused_selection = None;
+        self.paused_play_range = None;
         self.engine.transport.recording = false;
+        self.follow_stopped_position(played)
+    }
+
+    /// What Stop and Pause share once the transport has stopped at `transport.position`: the
+    /// insertion follows it (Insertion Follows Playback), the view scrolls to it (After
+    /// Playback scrolling), and the playhead follow resumes. Whether the insertion followed.
+    fn follow_stopped_position(&mut self, played: bool) -> bool {
+        let auditioning = std::mem::take(&mut self.auditioning);
         // Snapshot the session flags first: `session_mut` below needs a
         // mutable borrow, so no session borrow may span it.
         let (follow_insertion, after_playback, scroll) = {
@@ -564,7 +591,7 @@ impl SoundApp {
         };
         // A selection moved or made during the record pass is where the transport goes after it.
         let cued = std::mem::take(&mut self.selection_cued);
-        let follows = follow_insertion && !cued;
+        let follows = follow_insertion && !cued && !auditioning;
         if follows {
             let at = self.engine.transport.position;
             let edit = &self.engine.session().edit;
@@ -578,6 +605,25 @@ impl SoundApp {
         self.edit_layout.follow_hold = false;
         self.midi.resume_follow();
         follows
+    }
+
+    /// Pause, with `rest` asked for right after it: as Stop, but the transport keeps its playhead and the
+    /// next Play continues from it, while the selection that is played stays as it is. Pausing while stopped
+    /// does nothing.
+    fn pause_before(&mut self, rest: &[TransportRequest]) {
+        if !self.engine.transport.playing && !self.engine.transport.recording {
+            return;
+        }
+        // Insertion Follows Playback is about to turn the selection into a point: keep the range
+        // that was playing, so a resume still loops or ends where it did.
+        let range = soundcraft_engine::playback_range(self.engine.session());
+        // An open take is finished here, as Stop does.
+        self.stop_before(rest);
+        self.paused_play_range = Some(range);
+        // Remember the selection as it stands now (Insertion Follows Playback may have moved
+        // it): the pause lasts until the selection is changed.
+        self.engine.transport.paused = true;
+        self.engine.transport.paused_selection = Some(soundcraft_engine::playback_range(self.engine.session()));
     }
 
     /// Where a take that is placed after Stop, from its tail or once its files are finished, keeps the selections Stop
@@ -897,6 +943,10 @@ impl SoundApp {
                 Err(err) => {
                     self.cancel_midi_take();
                     self.ui.say(crate::localized_format!("Cannot record: {err}", err = err));
+                    // For want of an input: said until one opens (`input_back`).
+                    if self.recorder.is_none() {
+                        self.input_problem = Some(self.ui.status.clone());
+                    }
                     return;
                 }
             }
@@ -999,6 +1049,7 @@ impl SoundApp {
             if skipped_audio { p.set_recording_midi_only() } else { p.set_recording(true) }
         }
         self.engine.transport.recording = true;
+        self.auditioning = false;
         // A pass started: an audio device problem said before it no longer holds the status line,
         // so a MIDI device lost during this pass is said.
         self.audio_problem = None;
@@ -1049,11 +1100,14 @@ impl SoundApp {
         let e = &self.engine.session().edit;
         let sel = asked.unwrap_or_else(|| soundcraft_engine::playback_range(self.engine.session()));
         let (pre, post) = if e.pre_post_roll { (e.pre_roll, e.post_roll) } else { (0, 0) };
-        let from = (sel.start - pre).max(0);
+        // With no range to punch into, a paused transport records from the playhead it shows, not
+        // from the insertion it paused away from.
+        let base = if asked.is_none() && self.engine.is_paused() && sel.is_empty() { self.engine.transport.position } else { sel.start };
+        let from = (base - pre).max(0);
         let range = (!sel.is_empty()).then_some(sel);
         let looped = range.filter(|sel| e.loop_record && soundcraft_playback::loops(*sel));
         let end = range.filter(|_| looped.is_none()).map(|sel| sel.end + post);
-        let punch = range.or_else(|| (from < sel.start).then(|| Range::new(sel.start, Samples::MAX)));
+        let punch = range.or_else(|| (from < base).then(|| Range::new(base, Samples::MAX)));
         PassFromStop { from, end, looped, punch }
     }
 
@@ -1498,6 +1552,7 @@ impl SoundApp {
             stopped_at,
             unasked: false,
             followed: None,
+            over_edit_locked: self.engine.over_edit_locked,
         }
     }
 
@@ -1644,7 +1699,7 @@ impl SoundApp {
     /// The rest of `finish_recording`, once the input has taken in all the punch needs; the take
     /// is placed by the record offset in effect at the punch-out.
     fn complete_take(&mut self, end: TakeEnd) {
-        let TakeEnd { midi_pass, play_loop, record_offset, offset_set, cut, reached, stopped_at, unasked, followed } = end;
+        let TakeEnd { midi_pass, play_loop, record_offset, offset_set, cut, reached, stopped_at, unasked, followed, over_edit_locked } = end;
         // The audio input stops taking in first: waiting for the MIDI below would otherwise add
         // what the input hears meanwhile to the audio takes. No input device is open when the
         // pass was MIDI only.
@@ -1703,9 +1758,13 @@ impl SoundApp {
             placed: Vec::new(),
         });
         // A punch on the fly during loop playback starts mid-loop; a loop recording starts at the
-        // record start, which is stamped exactly.
-        let looped = if plan.pass.is_none() { play_loop } else { None };
-        plan.placement_offset = self.placement_offset(plan.start, looped, record_offset);
+        // record start, which is stamped exactly. A pass with no audio takes (MIDI only) has nothing
+        // to place by the offset and did not arm the input: its capture moment is an earlier
+        // take's, so it is not measured against this pass.
+        if !takes.is_empty() {
+            let looped = if plan.pass.is_none() { play_loop } else { None };
+            plan.placement_offset = self.placement_offset(plan.start, looped, record_offset);
+        }
         plan.record_offset = record_offset;
         // Here, once per take: the offset itself is asked for on every frame.
         if let Some(r) = self.recorder.as_ref().filter(|_| self.record_alignment_pending) {
@@ -1749,6 +1808,7 @@ impl SoundApp {
             // A bus take is made inside the mix: a device that skips leaves no hole in it.
             skipped: std::mem::take(&mut self.take_skipped) && from_device,
             followed,
+            over_edit_locked,
         };
         // The files of a long take in a Media Folder are read whole to finish them: that is done
         // off this thread, and the pass is placed after it. Its plan stays autosaved until then.
@@ -1901,6 +1961,7 @@ impl SoundApp {
             device_channels,
             skipped,
             followed,
+            over_edit_locked,
         } = ended;
         // What Cancel Take in the post-roll deletes, and how it knows the step this take makes.
         let files = plan.takes.iter().map(|t| t.path.clone()).chain(takes.iter().map(|(_, path)| path.clone())).collect();
@@ -1917,7 +1978,15 @@ impl SoundApp {
             Some(punch) => soundcraft_engine::io::Recording { punch: Some(punch), ..plan.clone() },
             None => plan.clone(),
         };
+        // The takes an earlier pass held give way to this pass's; their files are still looked after.
+        let session = self.engine.session_arc();
+        self.engine.locked_takes.next_pass(&session);
+        drop(session);
+        // The takes go over edit-locked clips by their pass's choice: a Record asked while a punch was in its tail
+        // has set the next pass's already.
+        let next_choice = std::mem::replace(&mut self.engine.over_edit_locked, over_edit_locked);
         let (mut placed, kept) = soundcraft_engine::io::finish_recording_published(&mut self.engine, &placing, takes, unasked, published);
+        self.engine.over_edit_locked = next_choice;
         // The takes are placed outside the command path, and can overwrite a clip an open dialog is for.
         self.dialogs.session_changed(self.engine.session());
         // A pass stopped before its range, a punch or a loop (still in the pre-roll), that never
@@ -1961,7 +2030,11 @@ impl SoundApp {
         let ids = &placed.clips;
         // A recorder error alone keeps nothing: a take that failed before its first frame leaves
         // no file.
-        self.last_take_kept = !ids.is_empty() || midi_clips > 0 || self.take_plan.is_some() || !placed.load_errors.is_empty();
+        self.last_take_kept = !ids.is_empty()
+            || midi_clips > 0
+            || self.take_plan.is_some()
+            || !placed.load_errors.is_empty()
+            || !self.engine.locked_takes.held.is_empty();
         // The "Record" step (audio, MIDI or both) stands alone: automation written after it, as
         // the transport plays on past a punch-out, starts a step of its own instead of joining
         // this one (an automation pass continues the step on top of the history).
@@ -1974,12 +2047,16 @@ impl SoundApp {
         }
         let kept_for_offset = std::mem::take(&mut placed.kept_for_offset);
         let offset_kept = (!kept_for_offset.is_empty()).then(|| self.offset_kept_status(&kept_for_offset, offset_set));
-        self.ui.status = if waiting && ids.is_empty() && midi_clips == 0 && !before_punch {
+        let locked = &self.engine.locked_takes;
+        let held = !locked.held.is_empty();
+        self.ui.status = if held && ids.is_empty() && midi_clips == 0 {
+            held_takes_status(locked)
+        } else if waiting && ids.is_empty() && midi_clips == 0 && !before_punch {
             crate::localization::text("Nothing could be placed in the session").to_string()
         } else if let Some(kept) = offset_kept.clone().filter(|_| ids.is_empty() && midi_clips == 0) {
             kept
         } else if plan.pass.is_some() && (midi_clips == 0 || placed.loop_takes > 0) {
-            if ids.is_empty() && loop_audio {
+            if ids.is_empty() && loop_audio && !held {
                 // Every position after the pre-roll is inside the loop.
                 loop_take_not_placed(&placed.load_errors, before_range, unasked)
             } else {
@@ -1993,8 +2070,21 @@ impl SoundApp {
             crate::localized_format!("Recorded {} clip(s)", ids.len() + midi_clips)
         };
         // Some tracks placed clips, others only lost theirs to the offset.
-        if let Some(kept) = offset_kept.filter(|_| !(ids.is_empty() && midi_clips == 0)) {
+        if let Some(kept) = offset_kept.filter(|_| held || !(ids.is_empty() && midi_clips == 0)) {
             self.ui.status = format!("{} {kept}", self.ui.status);
+        }
+        if held && (!ids.is_empty() || midi_clips > 0) {
+            self.ui.status = format!("{}; {}", self.ui.status, held_takes_status(locked));
+        }
+        if locked.cut > 0 {
+            self.ui.status += crate::localization::text("; a locked clip was cut around the take");
+        }
+        // Started from the window: ask whether to place the held takes, once no other dialog is open. A pass that does
+        // not ask also withdraws an earlier pass's question that is still waiting.
+        if held && over_edit_locked == soundcraft_engine::io::OverEditLocked::Ask {
+            self.dialogs.ask_place_takes();
+        } else {
+            self.dialogs.no_place_takes_due();
         }
         // A take that lost MIDI input, or whose end was not confirmed, is not reported as complete.
         if let Some(p) = midi_problem {
@@ -2032,7 +2122,18 @@ impl SoundApp {
         } else if !silent_inputs.is_empty() && !ids.is_empty() {
             self.say_silent_inputs(&silent_inputs);
         }
-        if skipped && !ids.is_empty() {
+        // A bus take is made inside the mix: a device that skips leaves no hole in it.
+        self.say_take_skipped(skipped, !ids.is_empty());
+        // (a take waiting to be placed was written, and waited for, above, with the Stop's mark)
+        if !unasked && !waiting {
+            self.autosave_after_stop();
+        }
+    }
+
+    /// Say that the audio device skipped during the pass, when it did (`skipped`) and `placed` (a take from the
+    /// device was placed).
+    fn say_take_skipped(&mut self, skipped: bool, placed: bool) {
+        if skipped && placed {
             let note = crate::localization::text("The audio device skipped during this take: what comes after the skip may be out of time.");
             log::warn!("recording: the audio device skipped during the take");
             let before = self.ui.status.clone();
@@ -2041,10 +2142,6 @@ impl SoundApp {
             if self.signal.take_note.as_ref() == Some(&before) {
                 self.signal.take_note = Some(self.ui.status.clone());
             }
-        }
-        // (a take waiting to be placed was written, and waited for, above, with the Stop's mark)
-        if !unasked && !waiting {
-            self.autosave_after_stop();
         }
     }
 
@@ -2233,6 +2330,22 @@ impl SoundApp {
         self.autosaver.as_ref().is_some_and(|w| w.flush_within(WAITING_TAKE_SAVE_LIMIT).is_ok())
     }
 
+    /// Record (or punch in or out) from the window: a take that would change an edit-locked clip is
+    /// held and the user is asked at the end of the pass whether to place it.
+    pub(crate) fn record_from_window(&mut self) -> Result<serde_json::Value, String> {
+        self.run("transport.record", json!({"over_edit_locked": "ask"}))
+    }
+
+    /// The Record buttons: Record Ready from stop, as [`Self::record_from_window`] otherwise. A pass they start asks
+    /// about a take that would change an edit-locked clip.
+    pub(crate) fn record_ready_from_window(&mut self) -> Result<serde_json::Value, String> {
+        let reply = self.run("transport.record_ready", json!({}))?;
+        if !self.engine.transport.recording {
+            self.engine.over_edit_locked = soundcraft_engine::io::OverEditLocked::Ask;
+        }
+        Ok(reply)
+    }
+
     /// While playing, record volume automation from fader positions for tracks in Write mode, and
     /// for Touch/Latch tracks whose fader is (or, for Latch, was) being moved. Send levels follow the
     /// same rules, per send, from its slot or its floating send window. Each point replaces the
@@ -2307,7 +2420,8 @@ impl SoundApp {
     /// which the document keeps until the ride gets there. The curve before that point stays, for playback to read from
     /// the moment it comes round a loop.
     pub(crate) fn session_to_play(&mut self) -> std::sync::Arc<soundcraft_model::Session> {
-        let mut session = self.engine.session_arc();
+        // A record-enabled audio track plays at its record level, without its volume lane.
+        let mut session = self.engine.audio_session_arc();
         // Nothing is written yet since the start or a jump.
         if self.last_write_at == i64::MIN {
             return session;
@@ -2522,8 +2636,13 @@ impl SoundApp {
         use soundcraft_model::AutomationMode as M;
         // The gesture state cached from the known UI phase, never hidden-tick stale input.
         let dragging = self.pointer_down && !self.write_pass.held_over_wrap;
-        let fader_track = match &self.gesture {
+        // A group rides with the held fader on either level; only the play level of the lead itself is a touch.
+        let fader_lead = match &self.gesture {
             Some(Gesture::Fader { track, .. }) => Some(*track),
+            _ => None,
+        };
+        let fader_track = match &self.gesture {
+            Some(Gesture::Fader { track, record: false, .. }) => Some(*track),
             _ => None,
         };
         let send_fader = match &self.gesture {
@@ -2534,12 +2653,12 @@ impl SoundApp {
         let members = |t: Option<TrackId>, send| {
             t.map_or_else(Vec::new, |t| crate::mix_window::carried_members(self, t, send).map(|m| m.id).collect::<Vec<_>>())
         };
-        let fader_group = members(fader_track, None);
+        let fader_group = members(fader_lead, None);
         let send_group = members(send_fader.map(|(t, _)| t), send_fader.map(|(_, slot)| slot));
         // One that stopped following (left the group, set to Read) needs a new move to follow again. While the held send
         // or the member's own is removed or replaced, the member isn't written but stays listed: Undo can bring that send
         // back, and it then goes on with the ride.
-        if let Some((lead, send)) = fader_track.map(|t| (t, None)).or(send_fader.map(|(t, slot)| (t, Some(slot)))) {
+        if let Some((lead, send)) = fader_lead.map(|t| (t, None)).or(send_fader.map(|(t, slot)| (t, Some(slot)))) {
             let riding: Vec<TrackId> = crate::mix_window::ridden_members(self, lead, send).map(|m| m.id).collect();
             self.carried.retain(|t, _| riding.contains(t) || send.is_some() && *t == lead);
         }
@@ -2554,7 +2673,8 @@ impl SoundApp {
         for t in &self.engine.session().tracks {
             let m = t.mixer.automation_mode;
             let member = fader_group.contains(&t.id);
-            if writes(m, dragging && (fader_track == Some(t.id) || member), self.touched.contains(&t.id)) {
+            // A fader on its record level sets the monitor level, not the automated play level.
+            if !self.engine.on_record_level(t) && writes(m, dragging && (fader_track == Some(t.id) || member), self.touched.contains(&t.id)) {
                 points.push((t.id, "volume".to_string(), t.mixer.volume_db, m));
                 self.touched.insert(t.id);
                 if member {
@@ -2863,9 +2983,35 @@ impl SoundApp {
     }
 
     /// Play from the timeline selection (the edit selection while the two are linked), honouring loop playback and
-    /// selection end.
+    /// selection end. After Pause, continue from the playhead instead of restarting the selection.
     pub fn play_from_selection(&mut self) {
-        self.play_range(soundcraft_engine::playback_range(self.engine.session()));
+        let sel = soundcraft_engine::playback_range(self.engine.session());
+        if self.engine.is_paused() {
+            // Paused and the selection untouched since: continue from the playhead. A click or a new
+            // range after the pause plays from there instead.
+            self.resume_from_pause(self.paused_play_range.unwrap_or(sel));
+        } else {
+            self.play_range(sel);
+        }
+    }
+
+    /// Play on from the paused playhead, in `sel` (the range that was playing at Pause, even when the
+    /// insertion has since followed the playhead and the selection is only a point).
+    fn resume_from_pause(&mut self, sel: Range) {
+        let s = self.engine.session();
+        let postroll = if s.edit.pre_post_roll { s.edit.post_roll } else { 0 };
+        let looping = s.edit.loop_playback;
+        let from = self.engine.transport.position.max(0);
+        // A playhead past the end of the selection is outside its loop, which would send
+        // the first block back to the loop start: play on from it without looping.
+        let inside = !sel.is_empty() && from < sel.end;
+        if looping && inside {
+            self.start_play(from, None, Some(sel));
+        } else if inside {
+            self.start_play(from, Some(sel.end + postroll), None);
+        } else {
+            self.start_play(from, None, None);
+        }
     }
 
     /// Play `sel` in a loop or to its end, or on from an insertion point.
@@ -2947,6 +3093,22 @@ impl SoundApp {
             self.play_loop = None;
         }
         self.engine.transport.position = at;
+        // A locate moves the selection with it. When it landed on the selection start, the pause
+        // ends: Play starts there in the normal way, with pre-roll and loop. Inside a range that
+        // stayed selected, the pause goes on from the new place.
+        if self.engine.transport.paused {
+            let sel = soundcraft_engine::playback_range(self.engine.session());
+            if sel.start == at {
+                self.engine.transport.paused = false;
+                self.engine.transport.paused_selection = None;
+                self.paused_play_range = None;
+            } else {
+                self.engine.transport.paused_selection = Some(sel);
+                // The pause now belongs to this selection, so a resume plays it, not the range
+                // kept at the earlier Pause.
+                self.paused_play_range = Some(sel);
+            }
+        }
         ended
     }
 
@@ -2982,6 +3144,7 @@ impl SoundApp {
         }
         self.play_loop = None;
         self.play_end = None;
+        self.auditioning = false;
         self.last_write_at = i64::MIN;
         self.write_start = at;
         self.engine.transport.position = at;
@@ -3201,6 +3364,15 @@ impl SoundApp {
         }
     }
 
+    /// Start a record pass with `over` as its choice over edit-locked clips. A pass that a Stop queued
+    /// before this Record ended was finished with its own choice. A start that was refused leaves the choice as it was.
+    fn start_record_pass(&mut self, over: soundcraft_engine::io::OverEditLocked, asked: Option<Range>) {
+        self.start_recording(asked);
+        if self.engine.transport.recording {
+            self.engine.over_edit_locked = over;
+        }
+    }
+
     /// Play or Space from stop: in Record Ready it starts the pass, otherwise playback.
     fn play_request(&mut self) {
         if self.record_ready() {
@@ -3219,6 +3391,8 @@ impl SoundApp {
                 p.stop();
             }
             self.disarm_record_ready(if pause { "Record Ready off: Pause was pressed." } else { "Record Ready off: Stop was pressed." });
+        } else if pause {
+            self.pause_before(rest);
         } else {
             self.stop_before(rest);
         }
@@ -3248,11 +3422,12 @@ impl SoundApp {
             if r == TransportRequest::RecordReady && self.refuse_while_bouncing_or_opening() {
                 return;
             }
-            let asked = match r {
-                TransportRequest::RecordInto(sel) => Some(sel),
-                _ => None,
+            let (asked, over) = match r {
+                TransportRequest::RecordInto(sel, over) => (Some(sel), over),
+                TransportRequest::Record(over) => (None, over),
+                _ => (None, self.engine.over_edit_locked),
             };
-            self.start_recording(asked);
+            self.start_record_pass(over, asked);
         }
     }
 
@@ -3335,12 +3510,12 @@ impl SoundApp {
                     }
                     self.meter_snapshot.loudness = soundcraft_mix::Loudness::default();
                     self.sim = None;
+                    self.auditioning = false;
                     self.play_end = None;
                     // The old capture belongs to the replaced document, never to the new one.
-                    self.recorder = None;
+                    self.close_input_for_new_document();
                     self.collect_retro();
                     self.retro.clear();
-                    self.recorder_failed = false;
                     self.bus_recorders.clear();
                     self.record_alignment_pending = false;
                     self.punch_tail_deadline = None;
@@ -3388,13 +3563,17 @@ impl SoundApp {
                         self.start_play(at, None, None);
                     }
                 }
-                TransportRequest::Stop | TransportRequest::Pause => {
+                TransportRequest::Stop => {
                     self.drop_record_request();
-                    self.stop_request(matches!(r, TransportRequest::Pause), reqs.as_slice());
+                    self.stop_request(false, reqs.as_slice());
                 }
-                TransportRequest::TogglePlay if self.is_playing() => self.stop_before(reqs.as_slice()),
+                TransportRequest::Pause => {
+                    self.drop_record_request();
+                    self.stop_request(true, reqs.as_slice());
+                }
+                TransportRequest::TogglePlay if self.is_playing() => self.pause_before(reqs.as_slice()),
                 TransportRequest::TogglePlay => self.play_request(),
-                TransportRequest::Record | TransportRequest::RecordInto(_) | TransportRequest::RecordReady => self.record_request(r),
+                TransportRequest::Record(_) | TransportRequest::RecordInto(..) | TransportRequest::RecordReady => self.record_request(r),
                 TransportRequest::CancelTake => {
                     self.cancel_take(reqs.as_slice());
                 }
@@ -3420,6 +3599,7 @@ impl SoundApp {
                     let end = (!sel.is_empty()).then_some(sel.end);
                     self.start_play(sel.start, end, None);
                 }
+                TransportRequest::AuditionRange(range) => self.start_audition(range),
                 // A pass cannot record at half speed yet: Record Ready stays for Play, and says so (as
                 // `transport.half_speed` does once Record Ready is on; this one was queued after a
                 // Record button in the same batch).
@@ -3502,21 +3682,8 @@ impl SoundApp {
                 self.pass_ended |= self.engine.transport.recording;
                 self.stop_play_unasked();
             }
-        } else if let Some((pos, end, looped)) = &mut self.sim {
-            let sr = self.engine.session().sample_rate.as_f64();
-            *pos += (f64::from(dt) * sr) as i64;
-            if let Some(l) = looped
-                && *pos >= l.end
-            {
-                *pos = l.start;
-            }
-            let stop = end.is_some_and(|e| *pos >= e);
-            self.engine.transport.position = *pos;
-            self.note_pass_at(self.engine.transport.position);
-            if stop {
-                self.pass_ended |= self.engine.transport.recording;
-                self.stop_play();
-            }
+        } else {
+            self.advance_simulated_playback(dt);
         }
         self.check_post_roll();
         if !self.meters_live() {
@@ -3528,6 +3695,34 @@ impl SoundApp {
             feed_meter(&mut self.listen_meter, [0.0, 0.0], &[], 0.0, dt);
         }
     }
+
+    fn advance_simulated_playback(&mut self, dt: f32) {
+        if let Some((pos, end, looped)) = &mut self.sim {
+            let sr = self.engine.session().sample_rate.as_f64();
+            *pos = pos.saturating_add((f64::from(dt) * sr) as i64);
+            if let Some(l) = looped
+                && *pos >= l.end
+            {
+                *pos = l.start;
+            }
+            let finished = end.filter(|&end| *pos >= end);
+            self.engine.transport.position = if self.auditioning { finished.unwrap_or(*pos) } else { *pos };
+            self.note_pass_at(self.engine.transport.position);
+            if finished.is_some() {
+                self.pass_ended |= self.engine.transport.recording;
+                self.stop_play();
+            }
+        }
+    }
+}
+
+/// What the status line says about the takes a record pass held because they would change an
+/// edit-locked clip, and where they are.
+pub(super) fn held_takes_status(locked: &soundcraft_engine::io::LockedTakes) -> String {
+    let tracks: std::collections::BTreeSet<_> = locked.held.iter().map(|h| h.track).collect();
+    let mut text = crate::localized_format!("{} take(s) not placed: they would change an edit-locked clip", tracks.len());
+    text += crate::localization::text(" (they stay in the Clip List)");
+    text
 }
 
 /// How long the input's callbacks are taken to be before it has run one: 10 ms, WASAPI's shared
@@ -5172,7 +5367,7 @@ mod tests {
         app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
         assert!(app.midi_connected() && soundcraft_engine::io::records_midi(&app.engine));
         let (revision, autosaved_rev) = (app.engine.revision, app.autosaved_rev);
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         app.handle_transport(1.0 / 60.0);
         let status = app.ui.status.clone();
         let refused = (app.engine.transport.recording, app.is_playing(), app.sim.is_some(), app.midi_take_inputs.len());
@@ -5182,7 +5377,7 @@ mod tests {
 
         // The same press with no take waiting starts the pass.
         app.take_plan = None;
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         app.handle_transport(1.0 / 60.0);
         let started = (app.engine.transport.recording, app.is_playing(), app.midi_take_inputs.len());
         let new_plan = app.take_plan.as_ref().map(|p| p.takes.len());
@@ -5536,7 +5731,7 @@ mod tests {
         app.engine.transport.position = 72_000;
         let track = app.engine.session().tracks[0].id;
         app.take_plan.as_mut().unwrap().takes = vec![soundcraft_engine::io::Take { track, path, channels: 1, bus: false }];
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         app.handle_transport(0.0);
         assert!(app.take_tail.is_some() && app.engine.transport.playing, "punched out, still playing");
         app.output_failed(crate::app::OutputTrouble::Gone, "Interface");
@@ -5571,7 +5766,7 @@ mod tests {
         app.engine.transport.recording = true;
         app.engine.transport.position = 72_000;
         app.take_plan.as_mut().unwrap().takes = vec![soundcraft_engine::io::Take { track: vocal, path, channels: 1, bus: false }];
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         app.handle_transport(0.0);
         assert!(app.take_tail.is_some(), "punched out");
         app.work.wait = std::time::Duration::ZERO;
@@ -5657,7 +5852,7 @@ mod tests {
         let mut app = app_punching(-480);
         app.stop_play();
         assert!(app.take_tail.is_some() && app.take_plan.is_some(), "the take waits for its tail");
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         app.handle_transport(1.0 / 60.0);
         assert!(app.take_tail.is_none(), "the tail was finished first");
         assert!(!app.ui.status.contains("still waiting to be placed"), "{}", app.ui.status);
@@ -5854,6 +6049,92 @@ mod tests {
         assert_eq!(app.placement_offset(48_000, None, app.ui.record_offset), 64);
     }
 
+    thread_local! {
+        /// This thread's log lines, while `logged` collects them.
+        static LOG_LINES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    struct LogCapture;
+
+    impl log::Log for LogCapture {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            LOG_LINES.with(|l| {
+                if let Some(lines) = l.borrow_mut().as_mut() {
+                    lines.push(record.args().to_string());
+                }
+            });
+        }
+        fn flush(&self) {}
+    }
+
+    /// What `f` logs on this thread; other tests' threads are not collected.
+    fn logged(f: impl FnOnce()) -> Vec<String> {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            if log::set_logger(&LogCapture).is_ok() {
+                log::set_max_level(log::LevelFilter::Info);
+            }
+        });
+        LOG_LINES.with(|l| *l.borrow_mut() = Some(Vec::new()));
+        f();
+        LOG_LINES.with(|l| l.borrow_mut().take().unwrap_or_default())
+    }
+
+    /// A MIDI-only pass after an audio take does not arm the input, which still holds that take's
+    /// capture moment: the pass places no audio, so it is not timed against that moment.
+    #[test]
+    fn a_midi_only_pass_after_an_audio_take_is_not_timed_by_that_take() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = std::env::temp_dir().join(format!("soundcraft-audio-then-midi-take-{}.wav", std::process::id()));
+        write_wav(&take, 4_800);
+        let placed = |lines: &[String]| lines.iter().any(|l| l.starts_with("recording placed"));
+        // The audio take is placed by the devices' timing (here without it: nothing is open).
+        let audio = logged(|| {
+            app.engine.transport.recording = true;
+            app.plan_recording(vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }], None);
+            app.finish_recording(None);
+        });
+        assert!(placed(&audio), "the audio take is timed: {audio:?}");
+        // The MIDI-only pass after it is not.
+        let midi = logged(|| {
+            app.engine.transport.recording = true;
+            app.plan_recording(Vec::new(), None);
+            app.finish_recording(None);
+        });
+        assert!(!placed(&midi), "a MIDI-only pass is not timed: {midi:?}");
+        assert!(app.take_plan.is_none(), "the pass is finished");
+        let _ = std::fs::remove_file(&take);
+    }
+
+    /// New, Open and Close Session keep an input opened first with the output (reopened now it
+    /// would monitor a device cycle late), and close any other, as before: on WASAPI, ALSA or two
+    /// devices the microphone does not stay open for the next document.
+    #[test]
+    fn a_new_document_keeps_only_an_input_opened_first_with_the_output() {
+        for first in [true, false] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let mut r = soundcraft_playback::record::Recorder::detached("Interface", 48_000, 1);
+            r.opened_first = first;
+            app.recorder = Some(r);
+            app.engine.transport_requests.push(TransportRequest::ResetSession);
+            app.handle_transport(0.0);
+            assert_eq!(app.recorder.is_some(), first, "opened first: {first}");
+            // The input kept is checked against the system default input again at the next record
+            // or monitor, as the one that opens anew is the default of that moment.
+            app.default_input_unchecked = false;
+            app.default_input_tuner_checked = true;
+            app.engine.transport_requests.push(TransportRequest::ResetSession);
+            app.handle_transport(0.0);
+            assert_eq!(app.default_input_unchecked, first, "opened first: {first}");
+            assert_eq!(app.default_input_tuner_checked, !first, "opened first: {first}");
+        }
+    }
+
     #[test]
     fn the_autosaved_take_plan_carries_the_record_offset() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
@@ -5971,6 +6252,47 @@ mod tests {
         plan.pass = None;
         plan.placement_offset = 0;
         assert!(!punch_tail_pending(&plan, 1, 1.0, &mut None));
+    }
+
+    #[test]
+    fn audition_plays_the_captured_range_once_and_stop_keeps_the_current_selection() {
+        let mut session = soundcraft_model::Session::default();
+        let unit = i64::from(session.sample_rate.hz());
+        session.edit.selection = Range::new(4 * unit, 6 * unit);
+        session.edit.pre_roll = unit;
+        session.edit.post_roll = 2 * unit;
+        session.edit.pre_post_roll = true;
+        session.edit.loop_playback = true;
+        session.edit.insertion_follows_playback = true;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, crate::Services::default());
+        app.run("transport.audition", json!({"part": "start_with_pre_roll"})).unwrap();
+        app.run("edit.select", json!({"start": 10 * unit, "end": 12 * unit})).unwrap();
+        app.engine.session_mut().edit.post_roll = 0;
+        let later_selection = app.engine.session().edit.selection;
+
+        app.handle_transport(0.0);
+        assert_eq!(app.sim, Some((3 * unit, Some(6 * unit), None)));
+        assert!(app.is_playing());
+        app.handle_transport(2.5);
+        assert!(app.is_playing());
+        app.handle_transport(1.0);
+        assert!(!app.is_playing());
+        assert_eq!(app.engine.transport.position, 6 * unit);
+        assert_eq!(app.engine.session().edit.selection, later_selection);
+
+        app.run("transport.audition", json!({"part": "pre_roll"})).unwrap();
+        app.handle_transport(0.0);
+        assert!(app.is_playing());
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert_eq!(app.engine.session().edit.selection, later_selection);
+
+        app.run("transport.play", json!({"from": 7 * unit})).unwrap();
+        app.handle_transport(0.0);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(!app.is_playing());
+        assert_eq!(app.engine.session().edit.selection, Range::point(7 * unit));
     }
 
     #[test]
@@ -7258,7 +7580,7 @@ mod tests {
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
             app.pointer_down = true;
-            app.gesture = Some(crate::Gesture::Fader { track: ride, start_db: 0.0 });
+            app.gesture = Some(crate::Gesture::Fader { track: ride, start_db: 0.0, record: false });
             for frame in 0..10 {
                 app.handle_transport(0.1);
                 let db = -10.0 + frame as f32;
@@ -7365,7 +7687,7 @@ mod tests {
         // Punch out two seconds in: the playhead must keep its place, not restart from the top.
         app.start_play(96_000, None, None);
         app.engine.transport.recording = true;
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         app.handle_transport(1.0 / 60.0);
         assert!(!app.engine.transport.recording, "the take ends");
         assert!(app.punch.is_none(), "the punch clears");
@@ -8099,7 +8421,7 @@ mod tests {
     /// what the track holds after the punch-out.
     #[test]
     fn a_punch_out_inside_the_punch_range_ends_the_take_there() {
-        for request in [TransportRequest::Record, TransportRequest::Stop] {
+        for request in [TransportRequest::Record(Default::default()), TransportRequest::Stop] {
             let (mut app, track, take) = app_punched_to_60_000("punch-out-inside");
             app.engine.transport_requests.push(request.clone());
             app.handle_transport(1.0 / 60.0);
@@ -8143,7 +8465,7 @@ mod tests {
         }
         app.sim = Some((30_000, None, None));
         app.engine.transport.position = 30_000;
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         app.handle_transport(0.0);
         assert!(app.take_tail.is_some() && app.is_playing(), "punched out, still playing");
         app.sim = Some((60_000, None, None));
@@ -8260,7 +8582,7 @@ mod tests {
     fn a_jump_ends_the_punch_where_it_leaves() {
         let (mut app, track, take) = app_punched_to_60_000("punch-out-after-jump");
         app.engine.transport_requests.push(TransportRequest::Locate(50_000));
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         app.handle_transport(1.0 / 60.0);
         let clips = app.engine.session().track(track).unwrap().clips().to_vec();
         let _ = std::fs::remove_file(&take);
@@ -8276,7 +8598,7 @@ mod tests {
             let (mut app, track, take) = app_punched_to_60_000("punch-out-after-restart");
             app.engine.session_mut().edit.selection = Range::point(50_000);
             app.engine.transport_requests.push(request.clone());
-            app.engine.transport_requests.push(TransportRequest::Record);
+            app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
             app.handle_transport(1.0 / 60.0);
             let clips = app.engine.session().track(track).unwrap().clips().to_vec();
             let _ = std::fs::remove_file(&take);
@@ -8305,7 +8627,7 @@ mod tests {
     /// the whole punch range.
     #[test]
     fn a_stop_handled_after_the_pass_ended_by_itself_keeps_the_punch_range() {
-        for request in [TransportRequest::Stop, TransportRequest::Record] {
+        for request in [TransportRequest::Stop, TransportRequest::Record(Default::default())] {
             let (mut app, track, take) = app_punched_to_60_000("stop-after-pass-end");
             app.engine.transport.recording = false;
             app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
@@ -9701,7 +10023,7 @@ mod tests {
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
-            app.engine.transport_requests.push(if punch_out { TransportRequest::Record } else { TransportRequest::Stop });
+            app.engine.transport_requests.push(if punch_out { TransportRequest::Record(Default::default()) } else { TransportRequest::Stop });
             app.handle_transport(1.0 / 60.0);
             assert_eq!(app.is_playing(), punch_out);
             let s = app.engine.session();
@@ -9710,6 +10032,46 @@ mod tests {
             assert_eq!(streamed, !punch_out, "punch-out: {punch_out}");
         }
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// One loop pass on two tracks, one of which holds its take over an edit-locked clip: the other track's
+    /// take counts, though only one clip was placed for two files.
+    #[test]
+    fn a_loop_pass_placed_on_one_of_two_tracks_counts_as_a_take() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+        let tracks: Vec<TrackId> = app.engine.session().tracks.iter().map(|t| t.id).collect();
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-one-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = |name: &str| {
+            let path = dir.join(name);
+            let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 48_000]] };
+            std::fs::write(&path, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+            path
+        };
+        soundcraft_engine::io::add_recording(&mut app.engine, 0, vec![(tracks[0], wav("Base.wav"))], None);
+        let base = app.engine.session().tracks[0].clips()[0].id;
+        app.run("clip.edit_lock", json!({"clips": [base.0]})).unwrap();
+        let takes = tracks
+            .iter()
+            .zip(["A.wav", "B.wav"])
+            .map(|(t, n)| soundcraft_engine::io::Take { track: *t, path: wav(n), channels: 1, bus: false })
+            .collect();
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: Some(48_000),
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes,
+            new_playlists: false,
+            placed: Vec::new(),
+        });
+        app.engine.transport.recording = true;
+        app.stop_play();
+        assert!(app.ui.status.starts_with("Loop-recorded 1 take(s); 1 take(s) not placed"), "{}", app.ui.status);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A loop take as long as the engine plays from disk (2^23 samples) does so once Stop places
@@ -10057,11 +10419,121 @@ mod tests {
         app.start_play(96_000, None, None);
         app.engine.transport.playing = false;
         app.engine.transport.recording = true;
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         app.handle_transport(1.0 / 60.0);
         assert!(!app.engine.transport.recording);
         assert!(!app.is_playing());
         assert_eq!(app.engine.transport.position, 96_000, "the playhead stays where it stopped");
+    }
+
+    /// A Stop and a Record that reach the window in one frame while a pass runs (a control client
+    /// sends both before the window handles either): the Stop ends the pass with the pass's choice
+    /// over edit-locked clips, and the Record starts the next pass with its own.
+    #[test]
+    fn a_record_queued_behind_a_stop_starts_its_pass_with_its_own_choice() {
+        use soundcraft_engine::io::OverEditLocked;
+        use soundcraft_playback::midi::MidiInputs;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        let track = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [track.0], "value": true})).unwrap();
+        app.run("transport.record", json!({"over_edit_locked": "place"})).unwrap();
+        app.handle_transport(1.0 / 6000.0);
+        assert!(app.engine.transport.recording, "the first pass runs");
+        app.run("transport.stop", json!({})).unwrap();
+        let r = app.run("transport.record", json!({"over_edit_locked": "keep"})).unwrap();
+        assert_eq!(r["over_edit_locked"], "keep", "the reply names the choice of the pass the call starts");
+        assert_eq!(app.engine.over_edit_locked, OverEditLocked::Place, "the running pass keeps its choice until it ends");
+        app.handle_transport(1.0 / 6000.0);
+        assert!(app.engine.transport.recording, "the Record started the next pass");
+        assert_eq!(app.engine.over_edit_locked, OverEditLocked::Keep, "the next pass has the Record's choice");
+        let r = app.run("transport.record", json!({"over_edit_locked": "ask"})).unwrap();
+        assert_eq!(r["over_edit_locked"], "keep", "a punch-out keeps the pass's choice");
+        app.handle_transport(1.0 / 6000.0);
+        assert!(!app.engine.transport.recording);
+        assert_eq!(app.engine.over_edit_locked, OverEditLocked::Keep);
+    }
+
+    /// Record the edit selection `from..to` on the armed tracks with `params`, playing a short note
+    /// at each of `notes`, and stop just after it.
+    fn record_range(app: &mut SoundApp, params: serde_json::Value, from: Samples, to: Samples, notes: &[Samples]) {
+        use soundcraft_playback::midi::RecordedMidi;
+        app.run("edit.select", json!({"start": from, "end": to})).unwrap();
+        app.run("transport.record", params).unwrap();
+        app.handle_transport(1.0 / 6000.0);
+        for &at in notes {
+            app.midi_take.push(RecordedMidi { at, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0, echo: false });
+            app.midi_take.push(RecordedMidi { at: at + 2_400, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0, echo: false });
+        }
+        let now = app.engine.transport.position;
+        app.handle_transport((to + 8_000 - now) as f32 / 48_000.0);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(1.0 / 6000.0);
+    }
+
+    /// Each clip on the first track: (start, end, time-locked, edit-locked, its notes' session ticks).
+    fn clips_and_notes(app: &SoundApp) -> Vec<(Samples, Samples, bool, bool, Vec<i64>)> {
+        let s = app.engine.session();
+        s.tracks[0]
+            .clips()
+            .iter()
+            .map(|c| {
+                let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+                let notes = match &c.content {
+                    soundcraft_model::ClipContent::Midi { sequence } => sequence.notes.iter().map(|n| base + n.start).collect(),
+                    _ => Vec::new(),
+                };
+                (c.start, c.end(), c.time_locked, c.edit_locked, notes)
+            })
+            .collect()
+    }
+
+    /// A take punched in over a locked MIDI clip (a note every second, 0–10 s; the punch 2–4 s) never lies
+    /// on top of it. A time-locked clip is cut around the take, its pieces keeping the lock, and its notes in
+    /// the punch are gone. Into an edit-locked clip the take is recorded directly, whatever the pass says
+    /// about edit-locked clips: the clip keeps its place and its lock, its notes in the punch give way to
+    /// the new one, nothing is held and no question opens.
+    #[test]
+    fn a_take_recorded_over_a_locked_clip_never_plays_on_top_of_it() {
+        use soundcraft_playback::midi::MidiInputs;
+        let (from, to, played) = (96_000, 192_000, 130_000);
+        for (lock, over) in [
+            ("clip.time_lock", json!({})),
+            ("clip.edit_lock", json!({})),
+            ("clip.edit_lock", json!({"over_edit_locked": "place"})),
+            ("clip.edit_lock", json!({"over_edit_locked": "ask"})),
+        ] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+            app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+            let track = app.engine.session().tracks[0].id;
+            app.run("mix.record_arm", json!({"tracks": [track.0], "value": true})).unwrap();
+            let base: Vec<Samples> = (0..10).map(|k| 24_000 + 48_000 * k).collect();
+            record_range(&mut app, json!({}), 0, 480_000, &base);
+            let id = app.engine.session().tracks[0].clips()[0].id.0;
+            app.run(lock, json!({"clips": [id]})).unwrap();
+            let before = clips_and_notes(&app);
+            record_range(&mut app, over.clone(), from, to, &[played]);
+            let case = format!("{lock} {over}");
+            let after = clips_and_notes(&app);
+            let ticks = |at: Samples| app.engine.session().tempo.samples_to_ticks(at, app.engine.session().sample_rate);
+            assert!(after.windows(2).all(|w| w[0].1 <= w[1].0), "{case}: clips overlap: {after:?}");
+            let in_punch: Vec<i64> = after.iter().flat_map(|c| c.4.iter().copied()).filter(|t| (ticks(from)..ticks(to)).contains(t)).collect();
+            assert_eq!(in_punch, vec![ticks(played)], "{case}: only the new note sounds in the punch: {after:?}");
+            assert!(app.engine.locked_takes.held.is_empty(), "{case}: nothing is held");
+            assert!(app.dialogs.open_name().is_none(), "{case}: no question");
+            assert!(app.ui.status.starts_with("Recorded 1 clip(s)") && !app.ui.status.contains("not placed"), "{case}: {}", app.ui.status);
+            if lock == "clip.edit_lock" {
+                assert_eq!(after.len(), 1, "{case}: recorded into the clip: {after:?}");
+                assert_eq!((after[0].0, after[0].1, after[0].2, after[0].3), (0, before[0].1, false, true), "{case}: the clip keeps place and lock");
+                continue;
+            }
+            let pieces: Vec<_> = after.iter().filter(|c| c.1 <= from || c.0 >= to).collect();
+            assert_eq!(pieces.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>(), [(0, from), (to, before[0].1)], "{case}: {after:?}");
+            assert!(pieces.iter().all(|c| (c.2, c.3) == (true, false)), "{case}: the pieces keep the lock: {after:?}");
+            assert!(app.ui.status.contains("a locked clip was cut"), "{case}: {}", app.ui.status);
+        }
     }
 
     /// A session playing with one record-enabled track of `kind` (`mono` audio or `midi`), and a
@@ -10088,7 +10560,7 @@ mod tests {
             if let Some(id) = mode {
                 app.run(id, json!({"value": true})).unwrap();
             }
-            app.engine.transport_requests.push(TransportRequest::Record);
+            app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
             app.handle_transport(1.0 / 60.0);
             assert!(!app.engine.transport.recording, "{mode:?}: no punch-in");
             assert!(app.take_plan.is_none(), "{mode:?}: nothing armed for a take");
@@ -10107,7 +10579,7 @@ mod tests {
         for id in ["options.quickpunch", "options.trackpunch", "options.destructive_punch"] {
             let mut app = playing_with_armed("mono");
             app.run(id, json!({"value": true})).unwrap();
-            app.engine.transport_requests.push(TransportRequest::Record);
+            app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
             app.handle_transport(1.0 / 60.0);
             assert!(!app.ui.status.contains("Punch Recording"), "{id}: {}", app.ui.status);
             assert!(app.ui.status.contains("no audio input device"), "{id}: {}", app.ui.status);
@@ -10119,7 +10591,7 @@ mod tests {
     #[test]
     fn record_while_playing_punches_midi_in_without_punch_recording() {
         let mut app = playing_with_armed("midi");
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         app.handle_transport(1.0 / 60.0);
         assert!(app.engine.transport.recording, "{}", app.ui.status);
         assert!(app.is_playing());
@@ -10134,7 +10606,7 @@ mod tests {
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
         let audio = app.engine.session().tracks[1].id;
         app.run("mix.record_arm", json!({"tracks": [audio.0], "value": true})).unwrap();
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         app.handle_transport(1.0 / 60.0);
         assert!(app.engine.transport.recording);
         assert!(app.take_plan.as_ref().is_some_and(|p| p.takes.is_empty()), "no audio take is armed");
@@ -10157,7 +10629,7 @@ mod tests {
         };
         armed_audio("Own", true);
         armed_audio("Plain", false);
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         app.handle_transport(1.0 / 60.0);
         assert!(app.engine.transport.recording, "{}", app.ui.status);
         assert!(app.take_plan.as_ref().is_some_and(|p| p.takes.is_empty()), "no audio take is armed");
@@ -10523,7 +10995,7 @@ mod tests {
             }
             app.sim = Some((pressed, None, None));
             app.engine.transport.position = pressed;
-            app.engine.transport_requests.push(TransportRequest::Record);
+            app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
             app.handle_transport(0.0);
             assert!(app.take_tail.is_some() && app.is_playing(), "{pressed}: punched out, still playing");
             app.sim = Some((66_000, None, None));
@@ -10583,6 +11055,59 @@ mod tests {
         assert!(kept);
     }
 
+    /// A track with an edit-locked clip over 0-96 000 and a pass's take of 24 000 samples at 48 000 waiting to be
+    /// placed (as in a punch's tail), the take's file in the app's media folder.
+    fn take_over_an_edit_locked_clip(app: &mut SoundApp, name: &str) -> soundcraft_model::TrackId {
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let dir = app.unsaved_media_dir().unwrap().join("Audio Files");
+        let base = dir.join(format!("{name}_base.wav"));
+        write_wav(&base, 96_000);
+        soundcraft_engine::io::add_recording(&mut app.engine, 0, vec![(track, base)], None);
+        let clip = app.engine.session().tracks[0].clips()[0].id.0;
+        app.run("clip.edit_lock", json!({"clips": [clip]})).unwrap();
+        let take = dir.join(format!("{name}_take.wav"));
+        write_wav(&take, 24_000);
+        app.record_start = 48_000;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 48_000,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            new_playlists: false,
+            placed: Vec::new(),
+            takes: vec![soundcraft_engine::io::Take { track, path: take, channels: 1, bus: false }],
+        });
+        track
+    }
+
+    /// A pass's takes go over edit-locked clips as that pass chose, also when a Record with another choice came in
+    /// during the punch's tail (a control client starting the next pass): an `ask` pass holds and asks, a `place`
+    /// pass cuts. The next pass keeps its own choice.
+    #[test]
+    fn a_take_finished_in_its_tail_keeps_its_passs_choice() {
+        use soundcraft_engine::io::OverEditLocked;
+        for (pass, next) in [(OverEditLocked::Ask, OverEditLocked::Place), (OverEditLocked::Place, OverEditLocked::Keep)] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let track = take_over_an_edit_locked_clip(&mut app, &format!("tail-{}", pass.name()));
+            app.engine.over_edit_locked = pass;
+            let end = app.take_end(None, false);
+            // The next pass's Record came in while the tail was pending.
+            app.engine.over_edit_locked = next;
+            app.complete_take(end);
+            let clips: Vec<_> = app.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.edit_locked)).collect();
+            if pass == OverEditLocked::Ask {
+                assert_eq!(clips, [(0, 96_000, true)], "{pass:?}: the locked clip stays whole");
+                assert_eq!(app.engine.locked_takes.held.len(), 1, "{pass:?}: the take is held");
+                assert!(app.dialogs.place_takes_waiting(), "{pass:?}: and the question asked");
+            } else {
+                assert_eq!(clips, [(0, 48_000, true), (48_000, 24_000, false), (72_000, 24_000, true)], "{pass:?}: cut");
+            }
+            assert_eq!(app.engine.over_edit_locked, next, "{pass:?}: the next pass keeps its choice");
+        }
+    }
     /// An app with one record-enabled `kind` track and no audio engine.
     fn armed_track(kind: &str) -> SoundApp {
         let mut app = app();
