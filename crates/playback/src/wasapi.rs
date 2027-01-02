@@ -82,8 +82,11 @@ pub(crate) fn try_output(host: &cpal::Host, shared: Arc<Shared>, session: &Arc<S
                 fault,
                 load,
                 name,
+                audio_system: Some("WASAPI".into()),
                 id,
                 config,
+                channel_names: Vec::new(),
+                extras: crate::extra::Extras::default(),
                 // Exclusive mode has no upper limit to report: the minimum and default periods
                 // are logged at the open.
                 buffer_range: None,
@@ -97,6 +100,13 @@ pub(crate) fn try_output(host: &cpal::Host, shared: Arc<Shared>, session: &Arc<S
                     keeps_up: n.keeps_up,
                 }),
                 skipped_passes,
+                // No input opens first beside an exclusive output: the input opens on the first
+                // record or monitor, exclusive too.
+                input: None,
+                #[cfg(all(windows, feature = "asio"))]
+                asio_device: None,
+                #[cfg(all(windows, feature = "asio"))]
+                recovery: None,
             }))
         }
         Err(e) => {

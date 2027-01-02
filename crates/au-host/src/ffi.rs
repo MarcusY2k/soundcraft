@@ -161,6 +161,7 @@ type MusicalTimeProc = unsafe extern "C" fn(*mut c_void, *mut u32, *mut f32, *mu
 type TransportStateProc = unsafe extern "C" fn(*mut c_void, *mut u8, *mut u8, *mut f64, *mut u8, *mut f64, *mut f64) -> OSStatus;
 type TransportState2Proc = unsafe extern "C" fn(*mut c_void, *mut u8, *mut u8, *mut u8, *mut f64, *mut u8, *mut f64, *mut f64) -> OSStatus;
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct HostCallbackInfo {
     host_user_data: *mut c_void,
@@ -212,6 +213,23 @@ impl HostTime {
         self.bar_start.store(t.bar_start.to_bits(), Ordering::Relaxed);
         self.numerator.store(t.numerator, Ordering::Relaxed);
         self.denominator.store(t.denominator, Ordering::Relaxed);
+    }
+
+    /// Moves on by `frames` of a block that is rendered in parts.
+    fn advance(&self, frames: usize) {
+        let rate = load_f64(&self.sample_rate);
+        if !self.playing.load(Ordering::Relaxed) || rate <= 0.0 {
+            return;
+        }
+        let quarters = load_f64(&self.quarters) + frames as f64 / rate * load_f64(&self.tempo) / 60.0;
+        let bar = f64::from(self.numerator.load(Ordering::Relaxed)) * 4.0 / f64::from(self.denominator.load(Ordering::Relaxed).max(1));
+        let bar_start = load_f64(&self.bar_start);
+        if bar > 0.0 && quarters >= bar_start + bar {
+            let bars = ((quarters - bar_start) / bar).floor();
+            self.bar_start.store((bar_start + bars * bar).to_bits(), Ordering::Relaxed);
+        }
+        self.samples.fetch_add(i64::try_from(frames).unwrap_or(0), Ordering::Relaxed);
+        self.quarters.store(quarters.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -482,6 +500,7 @@ unsafe extern "C" {
     ) -> OSStatus;
     fn AudioUnitReset(unit: AudioUnit, scope: u32, element: u32) -> OSStatus;
     fn MusicDeviceMIDIEvent(unit: AudioUnit, status: u32, data1: u32, data2: u32, offset: u32) -> OSStatus;
+    fn MusicDeviceSysEx(unit: AudioUnit, data: *const u8, length: u32) -> OSStatus;
     fn AUListenerCreate(
         proc_: ParamListenerProc,
         user: *mut c_void,
@@ -765,6 +784,11 @@ impl Instance {
         self.time().set(t);
     }
 
+    /// Moves that transport on by `frames`, for the next part of the same block.
+    pub fn advance_transport(&self, frames: usize) {
+        self.time().advance(frames);
+    }
+
     fn set_property<T>(&self, id: u32, scope: u32, element: u32, value: &T) -> OSStatus {
         // SAFETY: `value` points at a live `T` of `size_of::<T>()` bytes, matching what the
         // property expects (callers pass the documented type).
@@ -1023,6 +1047,13 @@ impl Instance {
     pub fn midi(&self, status: u8, data1: u8, data2: u8, offset: u32) -> bool {
         // SAFETY: the unit is live; the call only takes integers.
         unsafe { MusicDeviceMIDIEvent(self.unit, u32::from(status), u32::from(data1), u32::from(data2), offset) == 0 }
+    }
+
+    /// A SysEx message, from F0 to F7, at the start of the next render: the call takes no offset.
+    pub fn sysex(&self, message: &[u8]) -> bool {
+        let Ok(length) = u32::try_from(message.len()) else { return false };
+        // SAFETY: the unit is live, and `message` is `length` readable bytes for the duration of the call.
+        unsafe { MusicDeviceSysEx(self.unit, message.as_ptr(), length) == 0 }
     }
 
     pub fn get_param(&self, id: u32) -> Option<f32> {
@@ -1589,7 +1620,7 @@ impl StateLink {
         }
         let mut g = self.lock();
         if let Some(e) = &g.editor {
-            if e.is_visible() {
+            if e.is_open() {
                 e.raise();
                 return Ok(());
             }
@@ -1640,7 +1671,7 @@ impl StateLink {
     pub fn is_open(&self) -> bool {
         let g = self.lock();
         match &g.editor {
-            Some(e) if window::on_main_thread() => e.is_visible(),
+            Some(e) if window::on_main_thread() => e.is_open(),
             Some(_) => true,
             None => false,
         }
@@ -1648,7 +1679,7 @@ impl StateLink {
 
     /// The next [`StateLink::idle`] tears the view down (main thread only, false elsewhere).
     pub fn close_pending(&self) -> bool {
-        window::on_main_thread() && self.lock().editor.as_ref().is_some_and(|e| !e.is_visible())
+        window::on_main_thread() && self.lock().editor.as_ref().is_some_and(|e| !e.is_open())
     }
 
     /// Main-thread housekeeping: tears the view down when the user closed its window, otherwise
@@ -1659,7 +1690,7 @@ impl StateLink {
         }
         let mut g = self.lock();
         objc2::rc::autoreleasepool(|_| {
-            if g.editor.as_ref().is_some_and(|e| !e.is_visible()) {
+            if g.editor.as_ref().is_some_and(|e| !e.is_open()) {
                 if let Some(e) = g.editor.take() {
                     e.close();
                 }
@@ -1745,14 +1776,106 @@ impl Drop for Instance {
     }
 }
 
+/// `AudioObjectPropertyAddress`.
+#[repr(C)]
+struct PropertyAddress {
+    selector: u32,
+    scope: u32,
+    element: u32,
+}
+
+/// `kAudioObjectSystemObject`.
+const SYSTEM_OBJECT: u32 = 1;
+/// `kAudioHardwarePropertyDevices`.
+const PROP_DEVICES: u32 = u32::from_be_bytes(*b"dev#");
+/// `kAudioDevicePropertyDeviceUID`.
+const PROP_DEVICE_UID: u32 = u32::from_be_bytes(*b"uid ");
+/// `kAudioObjectPropertyElementName`.
+const PROP_ELEMENT_NAME: u32 = u32::from_be_bytes(*b"lchn");
+/// `kAudioObjectPropertyScopeGlobal`, `…ScopeInput` and `…ScopeOutput`.
+const HAL_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+const HAL_SCOPE_INPUT: u32 = u32::from_be_bytes(*b"inpt");
+const HAL_SCOPE_OUTPUT: u32 = u32::from_be_bytes(*b"outp");
+/// Most devices and channels read.
+const MAX_DEVICES: usize = 1024;
+const MAX_DEVICE_CHANNELS: usize = 1024;
+
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+    fn AudioObjectGetPropertyDataSize(
+        object: u32,
+        address: *const PropertyAddress,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        size: *mut u32,
+    ) -> OSStatus;
+    fn AudioObjectGetPropertyData(
+        object: u32,
+        address: *const PropertyAddress,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        size: *mut u32,
+        data: *mut c_void,
+    ) -> OSStatus;
+}
+
+/// A CFString property of a Core Audio object (`None` when it cannot be read).
+fn hal_string(object: u32, selector: u32, scope: u32, element: u32) -> Option<String> {
+    let address = PropertyAddress { selector, scope, element };
+    let mut value: CFTypeRef = ptr::null();
+    let mut size = std::mem::size_of::<CFTypeRef>() as u32;
+    // SAFETY: the address and size are live locals, and `value` has room for the one CF
+    // reference these string properties write; it is ours to release (the create rule).
+    let status = unsafe { AudioObjectGetPropertyData(object, &address, 0, ptr::null(), &mut size, ptr::from_mut(&mut value).cast()) };
+    if status != 0 || value.is_null() {
+        return None;
+    }
+    let text = cf_string(value);
+    release(value);
+    Some(text)
+}
+
+/// The Core Audio device whose UID is `uid`.
+fn hal_device(uid: &str) -> Option<u32> {
+    let address = PropertyAddress { selector: PROP_DEVICES, scope: HAL_SCOPE_GLOBAL, element: 0 };
+    let mut size = 0u32;
+    // SAFETY: the address and size are live locals.
+    if unsafe { AudioObjectGetPropertyDataSize(SYSTEM_OBJECT, &address, 0, ptr::null(), &mut size) } != 0 {
+        return None;
+    }
+    let mut ids = vec![0u32; (size as usize / std::mem::size_of::<u32>()).min(MAX_DEVICES)];
+    let mut size = (ids.len() * std::mem::size_of::<u32>()) as u32;
+    // SAFETY: `ids` holds `size` bytes; Core Audio writes at most that many and reports how
+    // many it wrote.
+    if unsafe { AudioObjectGetPropertyData(SYSTEM_OBJECT, &address, 0, ptr::null(), &mut size, ids.as_mut_ptr().cast()) } != 0 {
+        return None;
+    }
+    ids.truncate(size as usize / std::mem::size_of::<u32>());
+    ids.into_iter().find(|id| hal_string(*id, PROP_DEVICE_UID, HAL_SCOPE_GLOBAL, 0).is_some_and(|u| u == uid))
+}
+
+/// The names a Core Audio device gives its first `channels` input or output channels
+/// (`kAudioObjectPropertyElementName` on elements 1…), an empty string for each channel without
+/// one. Empty when no device has the UID `uid`.
+pub fn device_channel_names(uid: &str, input: bool, channels: usize) -> Vec<String> {
+    let Some(device) = hal_device(uid) else {
+        return Vec::new();
+    };
+    let scope = if input { HAL_SCOPE_INPUT } else { HAL_SCOPE_OUTPUT };
+    (1..=channels.min(MAX_DEVICE_CHANNELS) as u32).map(|element| hal_string(device, PROP_ELEMENT_NAME, scope, element).unwrap_or_default()).collect()
+}
+
 /// The host window of a unit's Cocoa view.
 mod window {
     use super::AudioUnit;
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Sel};
-    use objc2::{MainThreadMarker, MainThreadOnly, msg_send, sel};
-    use objc2_app_kit::{NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask};
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use objc2::runtime::{AnyClass, AnyObject, ProtocolObject, Sel};
+    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_app_kit::{
+        NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    };
+    use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+    use std::cell::Cell;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1771,15 +1894,50 @@ mod window {
         NSSize::new(side(s.width), side(s.height))
     }
 
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements, and `CloseDelegate` implements no `Drop`.
+        // No `#[name]`: objc2 then generates a crate- and version-specific name and reuses an
+        // already registered class of that name instead of panicking.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = Cell<bool>]
+        struct CloseDelegate;
+
+        // SAFETY: NSObjectProtocol has no safety requirements.
+        unsafe impl NSObjectProtocol for CloseDelegate {}
+
+        // SAFETY: the method below matches the NSWindowDelegate selector's signature.
+        unsafe impl NSWindowDelegate for CloseDelegate {
+            /// The user closed the window (the host's own `close` clears the delegate first); the
+            /// link tears it down at its next `idle`. Kept here rather than read from `isVisible`,
+            /// which is also false while the app is inactive and AppKit has hidden the window
+            /// (`hidesOnDeactivate`): switching to another app must not close the view.
+            #[unsafe(method(windowWillClose:))]
+            fn window_will_close(&self, _notification: &NSNotification) {
+                self.ivars().set(true);
+            }
+        }
+    );
+
+    impl CloseDelegate {
+        fn new(mtm: MainThreadMarker) -> Retained<CloseDelegate> {
+            let this = CloseDelegate::alloc(mtm).set_ivars(Cell::new(false));
+            // SAFETY: `init` of NSObject on a freshly allocated instance whose ivars are set.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
     /// A unit's Cocoa view inside its host `NSWindow` (titled and closable, floating above the
     /// app, not minimizable: as the VST3 host's). A view only ever lives inside this window: a
     /// view left outside one can call into its unit after the unit is gone. Holds one retain of
-    /// the window, the view and the factory that made it; main thread only.
+    /// the window, its delegate, the view and the factory that made it; main thread only.
     pub struct Editor {
         window: *mut NSWindow,
+        /// Knows whether the user closed the window, which only keeps a weak reference to it.
+        delegate: *mut CloseDelegate,
         view: *mut NSView,
         factory: *mut AnyObject,
-        /// Hidden by `set_aside`, so still open.
+        /// Hidden by `set_aside`, to be shown again.
         aside: AtomicBool,
     }
 
@@ -1850,8 +2008,11 @@ mod window {
             content.addSubview(&view);
             window.setContentSize(clamp(view.frame().size));
             window.center();
+            let delegate = CloseDelegate::new(mtm);
+            window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             Ok(Editor {
                 window: Retained::into_raw(window),
+                delegate: Retained::into_raw(delegate),
                 view: Retained::into_raw(view),
                 factory: Retained::into_raw(factory),
                 aside: AtomicBool::new(false),
@@ -1887,8 +2048,11 @@ mod window {
             }
         }
 
-        pub fn is_visible(&self) -> bool {
-            self.get().is_some_and(|(w, _)| self.aside.load(Ordering::Relaxed) || w.isVisible())
+        /// The user has not closed the window (AppKit may have hidden it while the app is
+        /// inactive). False off the main thread.
+        pub fn is_open(&self) -> bool {
+            // SAFETY: we hold a retain of the delegate until `close`; `get` checks the thread.
+            self.get().is_some() && unsafe { self.delegate.as_ref() }.is_some_and(|d| !d.ivars().get())
         }
 
         /// Hides the window while SoundCraft asks something, or shows it again without making it key:
@@ -1905,10 +2069,13 @@ mod window {
             }
         }
 
-        /// Takes the view out of the window and releases view, factory and window. Callers drain
-        /// an autorelease pool around it, before the unit is disposed.
+        /// Clears the window's delegate first (so closing the window here does not set the delegate's
+        /// closed flag; this must stay before `w.close()`), takes the view out of the window and
+        /// releases view, factory, window and delegate. Callers drain an autorelease pool around it,
+        /// before the unit is disposed.
         pub fn close(self) {
             let Some((w, v)) = self.get() else { return self.leak() };
+            w.setDelegate(None);
             v.removeFromSuperview();
             w.orderOut(None);
             w.close();
@@ -1917,14 +2084,18 @@ mod window {
                 drop(Retained::from_raw(self.view));
                 drop(Retained::from_raw(self.factory));
                 drop(Retained::from_raw(self.window));
+                drop(Retained::from_raw(self.delegate));
             }
         }
 
-        /// Leaves window, view and factory alive (off the main thread, where they can't be
+        /// Leaves window, delegate, view and factory alive (off the main thread, where they can't be
         /// closed). `Editor` has no destructor: this only documents the intent.
         pub fn leak(self) {}
     }
 }
+
+#[cfg(test)]
+pub(crate) mod test_unit;
 
 #[cfg(test)]
 mod tests {
